@@ -1,0 +1,7 @@
+{
+  "languageMode": "nonstrict",
+  "aliases": {
+    "lamia": "./src",
+    "parser": "./vendor/LuauParser"
+  }
+}
