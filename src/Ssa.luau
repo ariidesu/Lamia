@@ -1,8 +1,8 @@
 --!strict
 
-local IR = require("@lamia/IR")
-local Cfg = require("@lamia/Cfg")
-local Operands = require("@lamia/Operands")
+local IR = require("./IR")
+local Cfg = require("./Cfg")
+local Operands = require("./Operands")
 
 type Module = IR.Module
 type Proto = IR.Proto

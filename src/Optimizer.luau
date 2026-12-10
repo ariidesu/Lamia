@@ -1,11 +1,11 @@
 --!strict
 
-local IR = require("@lamia/IR")
-local Sccp = require("@lamia/Sccp")
-local DeadStore = require("@lamia/DeadStore")
-local NumericSpecialize = require("@lamia/NumericSpecialize")
-local ConstantPool = require("@lamia/ConstantPool")
-local FuseISA = require("@lamia/FuseISA")
+local IR = require("./IR")
+local Sccp = require("./Sccp")
+local DeadStore = require("./DeadStore")
+local NumericSpecialize = require("./NumericSpecialize")
+local ConstantPool = require("./ConstantPool")
+local FuseISA = require("./FuseISA")
 
 type Module = IR.Module
 type Proto = IR.Proto

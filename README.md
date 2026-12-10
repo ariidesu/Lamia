@@ -19,3 +19,12 @@ local emitted = Lamia.emit("local s = 0 for i = 1, 10 do s += i end return s")
 local plugin = require("<plugin path>")
 Lamia.mount(plugin)
 ```
+
+## Roblox Build
+
+Build a standalone Roblox `ModuleScript` model (`dist/Lamia.rbxm`, including `LuauParser`) from [default.project.json](default.project.json):
+
+```powershell
+rokit install
+rojo build -o dist/Lamia.rbxm
+```

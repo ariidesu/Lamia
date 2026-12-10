@@ -1,0 +1,9 @@
+{
+  "name": "Lamia",
+  "tree": {
+    "$path": "src",
+    "Parser": {
+      "$path": "vendor/LuauParser"
+    }
+  }
+}

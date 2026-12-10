@@ -1,16 +1,21 @@
 --!strict
 
-local Parser = require("@parser")
-local Constants = require("@lamia/Constants")
-local Buffer = require("@lamia/Buffer")
-local IR = require("@lamia/IR")
-local Codegen = require("@lamia/Codegen")
-local Optimizer = require("@lamia/Optimizer")
-local Assembler = require("@lamia/Assembler")
-local Vm = require("@lamia/Vm")
-local Env = require("@lamia/Env")
-local Plugins = require("@lamia/Plugins")
-local Emit = require("@lamia/Emit")
+local Parser: any
+do
+	local req: any = require
+	local ok, mod = pcall(req, "@self/Parser")
+	Parser = if ok then mod else require("@parser")
+end
+local Constants = require("@self/Constants")
+local Buffer = require("@self/Buffer")
+local IR = require("@self/IR")
+local Codegen = require("@self/Codegen")
+local Optimizer = require("@self/Optimizer")
+local Assembler = require("@self/Assembler")
+local Vm = require("@self/Vm")
+local Env = require("@self/Env")
+local Plugins = require("@self/Plugins")
+local Emit = require("@self/Emit")
 
 local Lamia = {}
 

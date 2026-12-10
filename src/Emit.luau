@@ -1,7 +1,7 @@
 --!strict
 
-local Vm = require("@lamia/Vm")
-local Constants = require("@lamia/Constants")
+local Vm = require("./Vm")
+local Constants = require("./Constants")
 
 local OP_NAME = Constants.OP_NAME
 

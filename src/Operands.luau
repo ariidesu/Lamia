@@ -1,6 +1,6 @@
 --!strict
 
-local IR = require("@lamia/IR")
+local IR = require("./IR")
 
 type Module = IR.Module
 type Proto = IR.Proto

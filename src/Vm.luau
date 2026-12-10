@@ -1,7 +1,7 @@
 --!strict
 
-local Constants = require("@lamia/Constants")
-local Buffer = require("@lamia/Buffer")
+local Constants = require("./Constants")
+local Buffer = require("./Buffer")
 
 local Vm = {}
 

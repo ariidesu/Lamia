@@ -1,8 +1,8 @@
 --!strict
 
-local Constants = require("@lamia/Constants")
-local Buffer = require("@lamia/Buffer")
-local IR = require("@lamia/IR")
+local Constants = require("./Constants")
+local Buffer = require("./Buffer")
+local IR = require("./IR")
 
 type Insn = IR.Insn
 type Proto = IR.Proto

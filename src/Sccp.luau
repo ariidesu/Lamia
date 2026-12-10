@@ -1,7 +1,7 @@
 --!strict
 
-local IR = require("@lamia/IR")
-local ConstantPool = require("@lamia/ConstantPool")
+local IR = require("./IR")
+local ConstantPool = require("./ConstantPool")
 
 type Module = IR.Module
 type Proto = IR.Proto
