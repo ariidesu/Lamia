@@ -1,4 +1,5 @@
 --!strict
+--!native
 
 local Constants = {}
 
@@ -313,8 +314,16 @@ Constants.C_KIND_ID = C_KIND_ID
 Constants.AUX_FMT = AUX_FMT
 Constants.AUX_FMT_ID = AUX_FMT_ID
 
+export type EncodableInsn = {
+	op: string,
+	a: number?,
+	b: number?,
+	c: number?,
+	aux: number?,
+}
+
 -- Packs hot constant-keyed ops into 1 word when the index fits, falling back to 2-word *x forms.
-function Constants.encodeInsn(insn: any): (string, number, number, number, number?)
+function Constants.encodeInsn(insn: EncodableInsn): (string, number, number, number, number?)
 	local op: string = insn.op
 	local a: number = insn.a or 0
 	local b: number = insn.b or 0

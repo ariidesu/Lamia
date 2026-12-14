@@ -1,4 +1,5 @@
 --!strict
+--!native
 
 local IR = require("./IR")
 

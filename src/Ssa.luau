@@ -1,4 +1,5 @@
 --!strict
+--!native
 
 local IR = require("./IR")
 local Cfg = require("./Cfg")
@@ -97,8 +98,9 @@ function Ssa.build(module: Module, proto: Proto, recordReaching: boolean?): Form
 		end
 	end
 
-	local useList: { { number } } = table.create(#code)
-	local defList: { { number } } = table.create(#code)
+	local emptyNums: { number } = {}
+	local useList: { { number } } = table.create(#code, emptyNums)
+	local defList: { { number } } = table.create(#code, emptyNums)
 	local defBlocks: { [number]: { [number]: boolean } } = {}
 	for pc, insn in code do
 		local uses, defs = Operands.of(module, maxstack, insn)
@@ -167,7 +169,8 @@ function Ssa.build(module: Module, proto: Proto, recordReaching: boolean?): Form
 			end
 		end
 		for pc = graph.starts[b], graph.finishes[b] do
-			if reachingOut then reachingOut[pc] = table.clone(current) end
+			local reach = reachingOut
+			if reach ~= nil then reach[pc] = table.clone(current) end
 			local u = {}
 			for _, r in useList[pc] do
 				if not pinned[r] then u[r] = current[r] end

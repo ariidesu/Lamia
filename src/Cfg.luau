@@ -1,4 +1,5 @@
 --!strict
+--!native
 
 local IR = require("./IR")
 
@@ -28,7 +29,7 @@ function Cfg.build(proto: Proto): Graph
 		if t ~= nil and t >= 1 and t <= n then leader[t] = true end
 		if (t ~= nil or TERMINATOR[insn.op]) and pc < n then leader[pc + 1] = true end
 	end
-	local starts, finishes, blockOf = {}, {}, table.create(n)
+	local starts: { number }, finishes: { number }, blockOf: { number } = {}, {}, table.create(n, 0)
 	local count = 0
 	for pc = 1, n do
 		if leader[pc] then
@@ -39,8 +40,12 @@ function Cfg.build(proto: Proto): Graph
 		blockOf[pc] = count
 	end
 	if count > 0 then finishes[count] = n end
-	local succ, pred = table.create(count), table.create(count)
-	for b = 1, count do succ[b], pred[b] = {}, {} end
+	local succ: { { number } } = {}
+	local pred: { { number } } = {}
+	for b = 1, count do
+		succ[b] = {}
+		pred[b] = {}
+	end
 	local function edge(from: number, toPc: number?)
 		if toPc == nil or toPc < 1 or toPc > n then return end
 		local to = blockOf[toPc]

@@ -1,9 +1,33 @@
 --!strict
+--!native
 
 local Env = {}
 
-function Env.new(overrides: { [string]: any }?, loader: any?, positionFn: any?, markError: any?, fenv: any?, vm: any?): { [string]: any }
-	local env: { [string]: any } = {
+-- Guest Luau environments and functions carry arbitrary dynamically-typed guest values.
+export type EnvTable = { [any]: any }
+export type GuestFn = (...any) -> ...any
+export type LoaderFn = (source: string, chunkname: string?, env: EnvTable) -> GuestFn
+export type FenvHooks = {
+	getEnv: (fn: GuestFn) -> EnvTable?,
+	setEnv: (fn: GuestFn, env: EnvTable) -> (),
+	currentEnv: () -> EnvTable?,
+	cellAtLevel: (level: number) -> { EnvTable }?,
+}
+export type VmHooks = {
+	depthSnapshot: () -> (number, number),
+	resetDepth: (d: number, e: number) -> (),
+	decorateError: (msg: any) -> any,
+}
+
+function Env.new(
+	overrides: { [string]: any }?,
+	loader: LoaderFn?,
+	positionFn: (() -> string)?,
+	markError: (() -> ())?,
+	fenv: FenvHooks?,
+	vm: VmHooks?
+): EnvTable
+	local env: EnvTable = {
 		print = print,
 		type = type,
 		typeof = typeof,
@@ -19,7 +43,7 @@ function Env.new(overrides: { [string]: any }?, loader: any?, positionFn: any?, 
 		rawset = rawset,
 		rawequal = rawequal,
 		rawlen = rawlen,
-		unpack = (table :: any).unpack,
+		unpack = table.unpack,
 		newproxy = newproxy,
 
 		string = string,
@@ -35,12 +59,13 @@ function Env.new(overrides: { [string]: any }?, loader: any?, positionFn: any?, 
 
 	do
 		-- Track only VM-created coroutines so coroutine.running() hides the host main thread.
-		local ourThreads: { [thread]: boolean } = setmetatable({}, { __mode = "k" }) :: any
-		local co = {}
-		for k, v in coroutine do
+		local ourThreads: { [thread]: boolean } = {}
+		setmetatable(ourThreads, { __mode = "k" })
+		local co: { [string]: any } = {}
+		for k, v in coroutine :: any do
 			co[k] = v
 		end
-		co.create = function(f)
+		co.create = function(f: GuestFn): thread
 			local t = coroutine.create(f)
 			ourThreads[t] = true
 			return t
@@ -51,14 +76,14 @@ function Env.new(overrides: { [string]: any }?, loader: any?, positionFn: any?, 
 			end
 			return ...
 		end
-		co.wrap = function(f)
+		co.wrap = function(f: GuestFn): GuestFn
 			local t = coroutine.create(f)
 			ourThreads[t] = true
-			return function(...)
+			return function(...: any): ...any
 				return finishResume(coroutine.resume(t, ...))
 			end
 		end
-		co.running = function()
+		co.running = function(): thread?
 			local cur = coroutine.running()
 			if cur ~= nil and ourThreads[cur] then
 				return cur
@@ -68,27 +93,28 @@ function Env.new(overrides: { [string]: any }?, loader: any?, positionFn: any?, 
 		env.coroutine = co
 	end
 
-	if vm then
+	if vm ~= nil then
+		local vmHooks = vm
 		local function finishPcall(d: number, e: number, ok: boolean, ...: any): ...any
 			if ok then
 				return true, ...
 			end
-			vm.resetDepth(d, e)
-			return false, vm.decorateError((...))
+			vmHooks.resetDepth(d, e)
+			return false, vmHooks.decorateError((...))
 		end
-		local function finishXpcall(d: number, e: number, handler: any, ok: boolean, ...: any): ...any
+		local function finishXpcall(d: number, e: number, handler: GuestFn, ok: boolean, ...: any): ...any
 			if ok then
 				return true, ...
 			end
-			vm.resetDepth(d, e)
-			return false, handler(vm.decorateError((...)))
+			vmHooks.resetDepth(d, e)
+			return false, handler(vmHooks.decorateError((...)))
 		end
-		env.pcall = function(f, ...)
-			local d, e = vm.depthSnapshot()
+		env.pcall = function(f: GuestFn, ...: any): ...any
+			local d, e = vmHooks.depthSnapshot()
 			return finishPcall(d, e, pcall(f, ...))
 		end
-		env.xpcall = function(f, handler, ...)
-			local d, e = vm.depthSnapshot()
+		env.xpcall = function(f: GuestFn, handler: GuestFn, ...: any): ...any
+			local d, e = vmHooks.depthSnapshot()
 			return finishXpcall(d, e, handler, pcall(f, ...))
 		end
 	else
@@ -97,14 +123,14 @@ function Env.new(overrides: { [string]: any }?, loader: any?, positionFn: any?, 
 	end
 
 	local function pos(): string
-		if positionFn then
+		if positionFn ~= nil then
 			return positionFn()
 		end
 		return ""
 	end
-	env.error = function(message: any, level: any?)
-		local lvl = level == nil and 1 or level
-		if markError then
+	env.error = function(message: any, level: number?)
+		local lvl = if level == nil then 1 else level
+		if markError ~= nil then
 			markError()
 		end
 		if type(message) == "string" and lvl ~= 0 then
@@ -113,9 +139,9 @@ function Env.new(overrides: { [string]: any }?, loader: any?, positionFn: any?, 
 			error(message, 0)
 		end
 	end
-	env.assert = function(cond: any, message: any?, ...)
+	env.assert = function(cond: any, message: any?, ...: any): ...any
 		if not cond then
-			if markError then
+			if markError ~= nil then
 				markError()
 			end
 			if message == nil then
@@ -130,9 +156,9 @@ function Env.new(overrides: { [string]: any }?, loader: any?, positionFn: any?, 
 	env._G = env
 	env._VERSION = _VERSION
 
-	env.collectgarbage = function(opt: any?)
+	env.collectgarbage = function(opt: string?): number
 		if opt == "count" then
-			return (gcinfo :: any)()
+			return gcinfo()
 		end
 		-- Luau exposes no forced-GC call; allocate to nudge a collection cycle.
 		if opt == nil or opt == "collect" then
@@ -144,8 +170,8 @@ function Env.new(overrides: { [string]: any }?, loader: any?, positionFn: any?, 
 	end
 	env.gcinfo = gcinfo
 
-	env.getfenv = function(target: any?)
-		if fenv then
+	env.getfenv = function(target: (number | GuestFn)?): EnvTable
+		if fenv ~= nil then
 			if type(target) == "function" then
 				local e = fenv.getEnv(target)
 				if e ~= nil then
@@ -158,15 +184,15 @@ function Env.new(overrides: { [string]: any }?, loader: any?, positionFn: any?, 
 				level = 1
 			end
 			local cell = fenv.cellAtLevel(level)
-			if cell then
+			if cell ~= nil then
 				return cell[1]
 			end
 			return fenv.currentEnv() or env
 		end
 		return env
 	end
-	env.setfenv = function(target: any, newenv: any)
-		if fenv then
+	env.setfenv = function(target: number | GuestFn, newenv: EnvTable): (number | GuestFn)?
+		if fenv ~= nil then
 			if type(target) == "function" then
 				fenv.setEnv(target, newenv)
 				return target
@@ -176,7 +202,7 @@ function Env.new(overrides: { [string]: any }?, loader: any?, positionFn: any?, 
 				level = 1
 			end
 			local cell = fenv.cellAtLevel(level)
-			if cell then
+			if cell ~= nil then
 				cell[1] = newenv
 			end
 			return nil
@@ -184,12 +210,13 @@ function Env.new(overrides: { [string]: any }?, loader: any?, positionFn: any?, 
 		return target
 	end
 
-	if loader then
-		local function doLoad(source: any, chunkname: any?)
+	if loader ~= nil then
+		local loadFn = loader
+		local function doLoad(source: string, chunkname: string?): ...any
 			if type(source) ~= "string" then
 				return nil, "loadstring: source must be a string"
 			end
-			local ok, result = pcall(loader, source, chunkname, env)
+			local ok, result = pcall(loadFn, source, chunkname, env)
 			if ok then
 				return result
 			else
@@ -200,7 +227,7 @@ function Env.new(overrides: { [string]: any }?, loader: any?, positionFn: any?, 
 		env.load = doLoad
 	end
 
-	if overrides then
+	if overrides ~= nil then
 		for k, v in overrides do
 			env[k] = v
 		end

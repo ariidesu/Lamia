@@ -1,4 +1,5 @@
 --!strict
+--!native
 
 local IR = require("./IR")
 
@@ -180,7 +181,7 @@ local function buildBlocks(proto: Proto): (number, { number }, { number }, { num
 	end
 
 	local function targetOf(insn: Insn): number?
-		local ref = (insn :: any)._tref
+		local ref = insn._tref
 		if ref ~= nil then
 			return indexOf[ref]
 		end
@@ -224,7 +225,7 @@ local function buildBlocks(proto: Proto): (number, { number }, { number }, { num
 
 	local succ1: { number } = table.create(blockCount, 0)
 	local succ2: { number } = table.create(blockCount, 0)
-	local preds: { { number } } = table.create(blockCount)
+	local preds: { { number } } = {}
 	for b = 1, blockCount do
 		preds[b] = {}
 	end
@@ -383,7 +384,6 @@ end
 
 local function optimizeSmall(module: Module, proto: Proto)
 	local code = proto.code
-	local count = #code
 	local maxstack = proto.maxstack
 	local blockCount, blockStart, blockEnd, succ1, succ2, preds = buildBlocks(proto)
 	local captured = collectCaptured1(module, proto)
@@ -392,7 +392,7 @@ local function optimizeSmall(module: Module, proto: Proto)
 	local bDef = table.create(blockCount, 0)
 	local liveIn = table.create(blockCount, 0)
 	local lastOut = table.create(blockCount, -1)
-	local queue = table.create(blockCount)
+	local queue = table.create(blockCount, 0)
 	local queued = table.create(blockCount, false)
 	local dirtyBlock: { [number]: boolean } = {}
 	for b = 1, blockCount do
@@ -725,7 +725,6 @@ end
 
 local function optimizeWide(module: Module, proto: Proto)
 	local code = proto.code
-	local count = #code
 	local maxstack = proto.maxstack
 	local words = math.ceil(maxstack / 32)
 	local stride = words * 4
@@ -744,7 +743,7 @@ local function optimizeWide(module: Module, proto: Proto)
 	local liveBuf = buffer.create(stride)
 	local nextLiveBuf = buffer.create(stride)
 
-	local queue = table.create(blockCount)
+	local queue = table.create(blockCount, 0)
 	local queued = table.create(blockCount, false)
 	local dirtyBlock: { [number]: boolean } = {}
 	for b = 1, blockCount do
@@ -977,7 +976,7 @@ function DeadStore.analyzeLiveness(module: Module, proto: Proto): Liveness
 				bUse[b] = u
 				bDef[b] = d
 			end
-			local queue = table.create(blockCount)
+			local queue = table.create(blockCount, 0)
 			local queued = table.create(blockCount, true)
 			for b = 1, blockCount do queue[b] = b end
 			local top = blockCount
@@ -1059,7 +1058,7 @@ function DeadStore.analyzeLiveness(module: Module, proto: Proto): Liveness
 					end
 				end
 			end
-			local queue = table.create(blockCount)
+			local queue = table.create(blockCount, 0)
 			local queued = table.create(blockCount, true)
 			for b = 1, blockCount do queue[b] = b end
 			local top = blockCount

@@ -1,4 +1,5 @@
 --!strict
+--!native
 
 local IR = require("./IR")
 local DeadStore = require("./DeadStore")
@@ -52,7 +53,7 @@ local function rewriteNop(insn: Insn)
 	insn.c = nil
 	insn.aux = nil
 	insn.target = nil
-	;(insn :: any)._tref = nil
+	insn._tref = nil
 end
 
 local function loadConstIndex(insn: Insn, pool: ConstantPool.Pool): number?
@@ -479,7 +480,7 @@ function FuseISA.optimize(module: Module, proto: Proto, pool: ConstantPool.Pool?
 				if not isCaptured(lhs) and not isLiveAfter(last2, a1) and not isCaptured(a1) then
 					i1.op = "gettable_jlt"
 					i1.a = lhs
-					;(i1 :: any)._tref = (i2 :: any)._tref
+					i1._tref = i2._tref
 					i1.target = i2.target
 					endPc[pc1] = last2
 					rewriteNop(i2)
@@ -494,7 +495,7 @@ function FuseISA.optimize(module: Module, proto: Proto, pool: ConstantPool.Pool?
 					i1.b = i1.c
 					i1.c = k
 					i1.aux = nil
-					;(i1 :: any)._tref = (i2 :: any)._tref
+					i1._tref = i2._tref
 					i1.target = i2.target
 					endPc[pc1] = last2
 					rewriteNop(i2)
@@ -516,7 +517,7 @@ function FuseISA.optimize(module: Module, proto: Proto, pool: ConstantPool.Pool?
 
 			if (op1 == "addk" or op1 == "addnumk") and op2 == "jump" then
 				i1.op = "addk_jump"
-				;(i1 :: any)._tref = (i2 :: any)._tref
+				i1._tref = i2._tref
 				i1.target = i2.target
 				endPc[pc1] = last2
 				rewriteNop(i2)

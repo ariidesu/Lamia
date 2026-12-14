@@ -1,4 +1,5 @@
 --!strict
+--!native
 
 local Constants = require("./Constants")
 local Buffer = require("./Buffer")
@@ -117,21 +118,20 @@ function Assembler.assemble(module: Module): buffer
 	Buffer.writeu8(buf, Constants.VERSION)
 
 	Buffer.writeu32(buf, #module.constants)
-	local function writeScalar(value: any)
-		local scalarType = type(value)
+	local function writeScalar(value: IR.ScalarConstant)
 		if value == nil then
 			Buffer.writeu8(buf, Constants.K_NIL)
-		elseif scalarType == "boolean" then
+		elseif type(value) == "boolean" then
 			Buffer.writeu8(buf, Constants.K_BOOLEAN)
 			Buffer.writeu8(buf, if value then 1 else 0)
-		elseif scalarType == "number" then
+		elseif type(value) == "number" then
 			Buffer.writeu8(buf, Constants.K_NUMBER)
 			Buffer.writef64(buf, value)
-		elseif scalarType == "string" then
+		elseif type(value) == "string" then
 			Buffer.writeu8(buf, Constants.K_STRING)
 			Buffer.writestring(buf, value)
 		else
-			error(`Assembler: unsupported scalar constant type '{scalarType}'`)
+			error(`Assembler: unsupported scalar constant type '{type(value)}'`)
 		end
 	end
 	for _, k in module.constants do
@@ -143,7 +143,7 @@ function Assembler.assemble(module: Module): buffer
 				writeScalar(entry.value)
 			end
 		else
-			writeScalar(k)
+			writeScalar(k :: IR.ScalarConstant)
 		end
 	end
 

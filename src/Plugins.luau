@@ -1,20 +1,30 @@
 --!strict
+--!native
+
+local IR = require("./IR")
+local Syntax = require("./vendor/LuauParser/Syntax")
 
 local Plugins = {}
+
+export type OptionsLike = {
+	chunkname: string?,
+}
 
 export type Context = {
 	stage: string,
 	chunkname: string,
 	source: string?,
-	options: any,
+	options: OptionsLike?,
 	metadata: { [any]: any },
 }
 
+export type HookName = "transformAst" | "transformIR" | "transformOptimizedIR" | "encodeBytecode" | "decodeBytecode"
+
 export type Plugin = {
 	name: string?,
-	transformAst: ((root: any, context: Context) -> any?)?,
-	transformIR: ((module: any, context: Context) -> any?)?,
-	transformOptimizedIR: ((module: any, context: Context) -> any?)?,
+	transformAst: ((root: Syntax.AstStatBlock, context: Context) -> Syntax.AstStatBlock?)?,
+	transformIR: ((module: IR.Module, context: Context) -> IR.Module?)?,
+	transformOptimizedIR: ((module: IR.Module, context: Context) -> IR.Module?)?,
 	encodeBytecode: ((bytecode: buffer, context: Context) -> buffer?)?,
 	decodeBytecode: ((bytecode: buffer, context: Context) -> buffer?)?,
 }
@@ -23,8 +33,22 @@ local function pluginName(plugin: Plugin, index: number): string
 	return plugin.name or `#{index}`
 end
 
-local function invoke(plugin: Plugin, index: number, hookName: string, value: any, context: Context): any
-	local hook = (plugin :: any)[hookName]
+local function getHook(plugin: Plugin, hookName: HookName): any
+	if hookName == "transformAst" then
+		return plugin.transformAst
+	elseif hookName == "transformIR" then
+		return plugin.transformIR
+	elseif hookName == "transformOptimizedIR" then
+		return plugin.transformOptimizedIR
+	elseif hookName == "encodeBytecode" then
+		return plugin.encodeBytecode
+	else
+		return plugin.decodeBytecode
+	end
+end
+
+local function invoke<T>(plugin: Plugin, index: number, hookName: HookName, value: T, context: Context): T
+	local hook = getHook(plugin, hookName)
 	if hook == nil then
 		return value
 	end
@@ -40,7 +64,7 @@ local function invoke(plugin: Plugin, index: number, hookName: string, value: an
 	return if replacement == nil then value else replacement
 end
 
-function Plugins.forward(plugins: { Plugin }?, hookName: string, value: any, context: Context): any
+function Plugins.forward<T>(plugins: { Plugin }?, hookName: HookName, value: T, context: Context): T
 	if plugins == nil then
 		return value
 	end
@@ -53,7 +77,7 @@ function Plugins.forward(plugins: { Plugin }?, hookName: string, value: any, con
 	return value
 end
 
-function Plugins.reverse(plugins: { Plugin }?, hookName: string, value: any, context: Context): any
+function Plugins.reverse<T>(plugins: { Plugin }?, hookName: HookName, value: T, context: Context): T
 	if plugins == nil then
 		return value
 	end
@@ -67,7 +91,7 @@ function Plugins.reverse(plugins: { Plugin }?, hookName: string, value: any, con
 	return value
 end
 
-function Plugins.context(options: any, source: string?): Context
+function Plugins.context(options: OptionsLike?, source: string?): Context
 	return {
 		stage = "",
 		chunkname = (options and options.chunkname) or '[string "..."]',
