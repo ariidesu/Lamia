@@ -1,38 +1,49 @@
 --!strict
+--!native
 
 local Constants = require("./Constants")
 local Buffer = require("./Buffer")
 
 local Vm = {}
 
-local OP = Constants.OP
+-- Dynamic guest value inside the interpreter register file and resolved operand arrays;
+-- guest Luau values undergo arbitrary metamethod/index/call dispatch on the hot loop.
+type GuestValue = any
 
-type DProto = {
+export type ScalarConstant = nil | boolean | number | string
+export type Constant = ScalarConstant | { [string]: ScalarConstant }
+export type UpvalDesc = { kind: number, index: number }
+export type EnvTable = { [any]: any }
+export type EnvCell = { EnvTable }
+export type ClosureFn = (...any) -> ...any
+
+export type DProto = {
 	numparams: number,
 	isvararg: boolean,
 	maxstack: number,
 	numupvals: number,
-	upvals: { { kind: number, index: number } },
+	upvals: { UpvalDesc },
 	ops: { number },
 	insA: { number },
-	insB: { any },
-	insC: { any },
-	insAux: { any },
+	insB: { GuestValue },
+	insC: { GuestValue },
+	insAux: { GuestValue },
 	insLine: { number },
 	insJump: { number },
 	count: number,
-	stackPool: { { any } },
+	stackPool: { { GuestValue } },
 }
 
 export type Module = {
-	constants: { any },
+	constants: { Constant },
 	protos: { DProto },
 	mainId: number,
 	chunkname: string?,
 	resolved: boolean?,
 }
 
-type Upval = { stack: { any }, index: number, closed: boolean, value: any }
+-- Positional upvalue cell: { backingTable, index, closedValue? }; closing redirects [1]=self, [2]=3.
+type Upval = { GuestValue }
 
 local AD_FORM = Constants.AD_FORM_ID
 local B_KIND = Constants.B_KIND_ID
@@ -304,8 +315,8 @@ function Vm.deserialize(bc: buffer, resolve: boolean?): Module
 	assert(version == Constants.VERSION, "Lamia: unsupported bytecode version")
 
 	local nconsts = Buffer.readu32(buf)
-	local constants = table.create(nconsts) :: {any}
-	local function readScalar(tag: number): any
+	local constants: { Constant } = {}
+	local function readScalar(tag: number): ScalarConstant
 		if tag == Constants.K_NIL then
 			return nil
 		elseif tag == Constants.K_BOOLEAN then
@@ -336,7 +347,7 @@ function Vm.deserialize(bc: buffer, resolve: boolean?): Module
 
 	local nprotos = Buffer.readu32(buf)
 	local mainId = Buffer.readu32(buf)
-	local protos = table.create(nprotos)
+	local protos: { DProto } = {}
 
 	for p = 1, nprotos do
 		local numparams = Buffer.readu32(buf)
@@ -344,7 +355,7 @@ function Vm.deserialize(bc: buffer, resolve: boolean?): Module
 		local maxstack = Buffer.readu32(buf)
 
 		local numupvals = Buffer.readu32(buf)
-		local upvals = table.create(numupvals)
+		local upvals: { UpvalDesc } = {}
 		for u = 1, numupvals do
 			local kind = Buffer.readu8(buf)
 			local index = Buffer.readu32(buf)
@@ -354,11 +365,11 @@ function Vm.deserialize(bc: buffer, resolve: boolean?): Module
 
 		local totalWords = Buffer.readu32(buf)
 		local instructionCount = math.min(totalWords, buffer.readu32(bc, buf.cursor + totalWords * 4))
-		local ops = table.create(instructionCount)
-		local insA = table.create(instructionCount)
-		local insB = table.create(instructionCount)
-		local insC = table.create(instructionCount)
-		local insAux = table.create(instructionCount)
+		local ops: { number } = table.create(instructionCount, 0)
+		local insA: { number } = table.create(instructionCount, 0)
+		local insB: { GuestValue } = table.create(instructionCount)
+		local insC: { GuestValue } = table.create(instructionCount)
+		local insAux: { GuestValue } = table.create(instructionCount)
 		local count = 0
 		local cursor = buf.cursor
 		local wordsEnd = cursor + totalWords * 4
@@ -435,8 +446,8 @@ function Vm.deserialize(bc: buffer, resolve: boolean?): Module
 					insAux[count] = -1
 				else
 					ops[count] = if op == o_gettablen2 then o_gettablek2 else op
-					local b: any
-					local c: any
+					local b: GuestValue
+					local c: GuestValue
 					if AD_FORM[op] then
 						local d = bit32.extract(word, 16, 16)
 						if d >= 32768 then
@@ -520,7 +531,7 @@ function Vm.deserialize(bc: buffer, resolve: boolean?): Module
 
 		local nlines = buffer.readu32(bc, cursor)
 		cursor += 4
-		local insLine = table.create(nlines)
+		local insLine: { number } = table.create(nlines, 0)
 		local runs = buffer.readu32(bc, cursor)
 		cursor += 4
 		local at = 0
@@ -570,7 +581,7 @@ function Vm.deserialize(bc: buffer, resolve: boolean?): Module
 	}
 end
 
-function Vm.loadModule(module: Module, env: any, chunkname: string?)
+function Vm.loadModule(module: Module, env: EnvTable, chunkname: string?): ClosureFn
 	if not module.resolved then
 		resolveModuleConstants(module)
 	end
@@ -579,18 +590,19 @@ function Vm.loadModule(module: Module, env: any, chunkname: string?)
 	return Vm.wrapClosure(module, mainProto, {}, env)
 end
 
-function Vm.load(bc: buffer, env: any, chunkname: string?)
+function Vm.load(bc: buffer, env: EnvTable, chunkname: string?): ClosureFn
 	return Vm.loadModule(Vm.deserialize(bc, true), env, chunkname)
 end
 
 -- Weak keys prevent retaining closures and captured frames; positional slots avoid hash lookups on call.
-local closureInfo: { [any]: any } = setmetatable({}, { __mode = "k" })
+local closureInfo: { [any]: { GuestValue } } = {}
+setmetatable(closureInfo, { __mode = "k" })
 
-local runProto: (Module, DProto, { Upval }, any, { any }, number) -> ...any
+local runProto: (Module, DProto, { Upval }, EnvCell, { GuestValue }, number) -> ...any
 
-local function wrapClosure(module: Module, proto: DProto, upvals: { Upval }, env: any, envCell: any?)
-	local cell = envCell or { env }
-	local fn = function(...)
+local function wrapClosure(module: Module, proto: DProto, upvals: { Upval }, env: EnvTable, envCell: EnvCell?): ClosureFn
+	local cell: EnvCell = envCell or { env }
+	local fn: ClosureFn = function(...: any): ...any
 		return runProto(module, proto, upvals, cell, { ... }, select("#", ...))
 	end
 	closureInfo[fn] = { module, proto, upvals, cell }
@@ -598,10 +610,10 @@ local function wrapClosure(module: Module, proto: DProto, upvals: { Upval }, env
 end
 Vm.wrapClosure = wrapClosure
 
-local envStack: { any } = {}
+local envStack: { EnvCell } = {}
 local envStackTop = 0
 
-function Vm.envCellAtLevel(level: number): any
+function Vm.envCellAtLevel(level: number): EnvCell?
 	local idx = envStackTop - (level - 1)
 	if idx >= 1 and idx <= envStackTop then
 		return envStack[idx]
@@ -609,14 +621,14 @@ function Vm.envCellAtLevel(level: number): any
 	return nil
 end
 
-function Vm.getClosureEnv(fn: any): any
+function Vm.getClosureEnv(fn: ClosureFn): EnvTable?
 	local info = closureInfo[fn]
 	if info then
 		return info[4][1]
 	end
 	return nil
 end
-function Vm.setClosureEnv(fn: any, newenv: any): boolean
+function Vm.setClosureEnv(fn: ClosureFn, newenv: EnvTable): boolean
 	local info = closureInfo[fn]
 	if info then
 		info[4][1] = newenv
@@ -625,25 +637,27 @@ function Vm.setClosureEnv(fn: any, newenv: any): boolean
 	return false
 end
 
-local EMPTY_VARARGS: { any } = table.freeze({})
+local EMPTY_VARARGS: { GuestValue } = {}
+table.freeze(EMPTY_VARARGS)
 
 local MAX_CALL_DEPTH = 5000
 local MAX_TAIL_ITERS = 20000
 local callDepth = 0
 
 -- Hot interpreter state kept in module upvalues rather than Vm fields to avoid keyed table writes.
-local EMPTY_LINES: { number } = table.freeze({})
+local EMPTY_LINES: { number } = {}
+table.freeze(EMPTY_LINES)
 local lineTable: { number } = EMPTY_LINES
 local linePc = 1
 local currentChunkname = '[string "?"]'
 local userErrorFlag = false
-local currentEnvCell: any = nil
+local currentEnvCell: EnvCell? = nil
 local function currentLine(): number
 	return lineTable[linePc] or 0
 end
 Vm.currentLine = currentLine
-function Vm.currentEnv(): any
-	return currentEnvCell and currentEnvCell[1] or nil
+function Vm.currentEnv(): EnvTable?
+	return if currentEnvCell ~= nil then currentEnvCell[1] else nil
 end
 function Vm.setChunkname(name: string)
 	currentChunkname = name
@@ -691,9 +705,9 @@ function Vm.decorateError(msg: any): any
 end
 
 -- Bound as an upvalue so internal calls skip a keyed Vm.runProtoInner lookup.
-local runInner: (Module, DProto, { Upval }, any, { any }, number, number?) -> ...any
+local runInner: (Module, DProto, { Upval }, EnvCell, { GuestValue }, number, number?) -> ...any
 
-local function finishProto(prevLines: { number }, prevChunk: string, prevEnv: any, ...)
+local function finishProto(prevLines: { number }, prevChunk: string, prevEnv: EnvCell?, ...: any): ...any
 	lineTable = prevLines
 	currentChunkname = prevChunk
 	currentEnvCell = prevEnv
@@ -707,10 +721,10 @@ function Vm.runProto(
 	module: Module,
 	proto: DProto,
 	upvals: { Upval },
-	env: any,
-	args: { any },
+	env: EnvCell,
+	args: { GuestValue },
 	nargs: number
-)
+): ...any
 	callDepth += 1
 	if callDepth > MAX_CALL_DEPTH then
 		callDepth -= 1
@@ -726,37 +740,37 @@ function Vm.runProto(
 end
 runProto = Vm.runProto
 
-function Vm.runProtoInner(
+function runInner(
 	module: Module,
 	proto: DProto,
 	upvals: { Upval },
-	envCell: any,
-	args: { any },
+	envCell: EnvCell,
+	args: { GuestValue },
 	nargs: number,
 	argBase: number?
-)
+): ...any
 	local firstArg = argBase or 1
 	local protos = module.protos
 	local tailCount = 0
-	local pendingStack: { any }? = nil
-	local pendingPool: { { any } }? = nil
+	local pendingStack: { GuestValue }? = nil
+	local pendingPool: { { GuestValue } }? = nil
 	while true do
-		local ops = proto.ops
-		local insA = proto.insA
-		local insB = proto.insB
-		local insC = proto.insC
-		local insAux = proto.insAux
+		local ops: { number } = proto.ops
+		local insA: { number } = proto.insA
+		local insB: { GuestValue } = proto.insB
+		local insC: { GuestValue } = proto.insC
+		local insAux: { GuestValue } = proto.insAux
 
 		local stackPool = proto.stackPool
 		local poolIndex = #stackPool
-		local stack: { any }
+		local stack: { GuestValue }
 		if poolIndex == 0 then
 			stack = table.create(proto.maxstack)
 		else
 			stack = stackPool[poolIndex]
 			stackPool[poolIndex] = nil
 		end
-		local initialEnv: any = nil
+		local initialEnv: GuestValue = nil
 		local numparams = proto.numparams
 
 		if nargs >= numparams then
@@ -780,7 +794,7 @@ function Vm.runProtoInner(
 			end
 		end
 
-		local varargs: { any }
+		local varargs: { GuestValue }
 		local nvarargs = 0
 		if proto.isvararg and nargs > numparams then
 			varargs = table.create(nargs - numparams)
@@ -794,7 +808,7 @@ function Vm.runProtoInner(
 
 		if pendingStack ~= nil then
 			table.clear(pendingStack)
-			local pool = pendingPool :: { { any } }
+			local pool = pendingPool :: { { GuestValue } }
 			pool[#pool + 1] = pendingStack
 			pendingStack = nil
 			pendingPool = nil
@@ -803,10 +817,10 @@ function Vm.runProtoInner(
 		local top = 0
 		local pc = 1
 		local tailcalled = false
-		local openUpvals: { [number]: any }? = nil
+		local openUpvals: { [number]: Upval }? = nil
 
-		local insLine = proto.insLine
-		local insJump = proto.insJump
+		local insLine: { number } = proto.insLine
+		local insJump: { number } = proto.insJump
 		lineTable = insLine
 		if module.chunkname ~= nil then
 			currentChunkname = module.chunkname
@@ -978,11 +992,7 @@ function Vm.runProtoInner(
 					elseif op == o_getupval then
 						-- @opcode 87 getupval
 						local uv = upvals[insB[pc]]
-						if uv.closed then
-							stack[a] = uv.value
-						else
-							stack[a] = uv.stack[uv.index]
-						end
+						stack[a] = uv[1][uv[2]]
 						-- @endopcode
 					else
 						linePc = pc
@@ -1241,6 +1251,7 @@ function Vm.runProtoInner(
 									proto = info[2]
 									upvals = info[3]
 									envCell = info[4]
+									envStack[envStackTop] = envCell
 									protos = module.protos
 									args = stack
 									firstArg = a + 1
@@ -1313,7 +1324,7 @@ function Vm.runProtoInner(
 							elseif op == o_getupval_move_load then
 								-- @opcode 148 getupval_move_load
 								local uv = upvals[insB[pc]]
-								stack[a] = if uv.closed then uv.value else uv.stack[uv.index]
+								stack[a] = uv[1][uv[2]]
 								stack[a + 1] = stack[insC[pc]]
 								stack[a + 2] = insAux[pc]
 								-- @endopcode
@@ -1424,7 +1435,7 @@ function Vm.runProtoInner(
 								-- @opcode 126 getupval_gettablek
 								linePc = pc
 								local uv = upvals[insB[pc]]
-								stack[a] = (if uv.closed then uv.value else uv.stack[uv.index])[insC[pc]]
+								stack[a] = uv[1][uv[2]][insC[pc]]
 								-- @endopcode
 							else
 								linePc = pc
@@ -1433,9 +1444,9 @@ function Vm.runProtoInner(
 						end
 					end
 				else
-					if op < 66 then
-						if op < 54 then
-							if op < 48 then
+					if op < 65 then
+						if op < 53 then
+							if op < 47 then
 								if op == o_muladdk then
 									-- @opcode 152 muladdk
 									linePc = pc
@@ -1467,19 +1478,19 @@ function Vm.runProtoInner(
 									linePc = pc
 									stack[a][stack[insB[pc]]] = stack[insC[pc]] * stack[insAux[pc]]
 									-- @endopcode
-								elseif op == o_getupval_move2 then
-									-- @opcode 147 getupval_move2
-									local uv = upvals[insB[pc]]
-									stack[a] = if uv.closed then uv.value else uv.stack[uv.index]
-									stack[a + 1] = stack[insC[pc]]
-									stack[a + 2] = stack[insAux[pc]]
-									-- @endopcode
 								else
 									linePc = pc
 									error(`Lamia VM: unhandled opcode {op} ('{Constants.OP_NAME[op]}') at pc {pc}`)
 								end
 							else
-								if op == o_newtable then
+								if op == o_getupval_move2 then
+									-- @opcode 147 getupval_move2
+									local uv = upvals[insB[pc]]
+									stack[a] = uv[1][uv[2]]
+									stack[a + 1] = stack[insC[pc]]
+									stack[a + 2] = stack[insAux[pc]]
+									-- @endopcode
+								elseif op == o_newtable then
 									-- @opcode 96 newtable
 									local size = insB[pc]
 									stack[a] = if size == 0 then {} else table.create(size)
@@ -1505,21 +1516,21 @@ function Vm.runProtoInner(
 									linePc = pc
 									if not (stack[insB[pc]] ~= insC[pc]) then pc += insJump[pc] end
 									-- @endopcode
-								elseif op == o_getglobal then
-									-- @opcode 83 getglobal
-									linePc = pc
-									local currentEnv = envCell[1]
-									if initialEnv == nil then initialEnv = currentEnv end
-									stack[a] = currentEnv[insC[pc]]
-									-- @endopcode
 								else
 									linePc = pc
 									error(`Lamia VM: unhandled opcode {op} ('{Constants.OP_NAME[op]}') at pc {pc}`)
 								end
 							end
 						else
-							if op < 60 then
-								if op == o_callnative1 then
+							if op < 59 then
+								if op == o_getglobal then
+									-- @opcode 83 getglobal
+									linePc = pc
+									local currentEnv = envCell[1]
+									if initialEnv == nil then initialEnv = currentEnv end
+									stack[a] = currentEnv[insC[pc]]
+									-- @endopcode
+								elseif op == o_callnative1 then
 									-- @opcode 99 callnative1
 									linePc = pc
 									local c = insC[pc]
@@ -1563,17 +1574,17 @@ function Vm.runProtoInner(
 									linePc = pc
 									stack[a] = stack[insB[pc]] * stack[insC[pc]] * stack[insAux[pc]]
 									-- @endopcode
-								elseif op == o_gettablek2 then
-									-- @opcode 122 gettablek2
-									linePc = pc
-									stack[a] = stack[insB[pc]][insC[pc]][insAux[pc]]
-									-- @endopcode
 								else
 									linePc = pc
 									error(`Lamia VM: unhandled opcode {op} ('{Constants.OP_NAME[op]}') at pc {pc}`)
 								end
 							else
-								if op == o_sub_gettablek2 then
+								if op == o_gettablek2 then
+									-- @opcode 122 gettablek2
+									linePc = pc
+									stack[a] = stack[insB[pc]][insC[pc]][insAux[pc]]
+									-- @endopcode
+								elseif op == o_sub_gettablek2 then
 									-- @opcode 142 sub_gettablek2
 									linePc = pc
 									local k = insAux[pc]
@@ -1633,10 +1644,6 @@ function Vm.runProtoInner(
 									linePc = pc
 									stack[a] = stack[insB[pc]] / stack[insC[pc]]
 									-- @endopcode
-								elseif op == o_addnum then
-									-- @opcode 2 addnum
-									stack[a] = stack[insB[pc]] + stack[insC[pc]]
-									-- @endopcode
 								else
 									linePc = pc
 									error(`Lamia VM: unhandled opcode {op} ('{Constants.OP_NAME[op]}') at pc {pc}`)
@@ -1644,9 +1651,13 @@ function Vm.runProtoInner(
 							end
 						end
 					else
-						if op < 83 then
-							if op < 73 then
-								if op == o_forprep1 then
+						if op < 79 then
+							if op < 72 then
+								if op == o_addnum then
+									-- @opcode 2 addnum
+									stack[a] = stack[insB[pc]] + stack[insC[pc]]
+									-- @endopcode
+								elseif op == o_forprep1 then
 									-- @opcode 113 forprep1
 									linePc = pc
 									local index = tonumber(stack[a])
@@ -1678,19 +1689,21 @@ function Vm.runProtoInner(
 									-- @opcode 109 closure
 									linePc = pc
 									local childProto = protos[insC[pc]]
-									local childUpvals = table.create(childProto.numupvals)
+									local childUpvals: { Upval } = {}
 									for i = 1, childProto.numupvals do
 										local desc = childProto.upvals[i]
 										if desc.kind == 0 then
 											local reg = desc.index
-											local ou = openUpvals
-											if ou == nil then
+											local ou: { [number]: Upval }
+											if openUpvals == nil then
 												ou = {}
 												openUpvals = ou
+											else
+												ou = openUpvals
 											end
 											local cell = ou[reg]
 											if cell == nil then
-												cell = { stack = stack, index = reg }
+												cell = { stack, reg }
 												ou[reg] = cell
 											end
 											childUpvals[i] = cell
@@ -1705,64 +1718,66 @@ function Vm.runProtoInner(
 									linePc = pc
 									stack[a] = stack[insB[pc]] % stack[insC[pc]]
 									-- @endopcode
-								elseif op == o_add_gettablek then
-									-- @opcode 170 add_gettablek
-									linePc = pc
-									stack[a] = stack[insB[pc]] + stack[insC[pc]][insAux[pc]]
-									-- @endopcode
 								else
 									linePc = pc
 									error(`Lamia VM: unhandled opcode {op} ('{Constants.OP_NAME[op]}') at pc {pc}`)
 								end
 							else
-								if op < 78 then
-									if op == o_mulnumk then
-										-- @opcode 11 mulnumk
-										stack[a] = stack[insB[pc]] * insC[pc]
-										-- @endopcode
-									elseif op == o_jumpnumifnoteqk then
-										-- @opcode 46 jumpnumifnoteqk
-										if not (stack[insB[pc]] == insC[pc]) then pc += insJump[pc] end
-										-- @endopcode
-									elseif op == o_subk_callself1 then
-										-- @opcode 151 subk_callself1
-										linePc = pc
-										stack[a + 1] = stack[insB[pc]] - insC[pc]
-										callDepth += 1
-										if callDepth > MAX_CALL_DEPTH then
-											callDepth -= 1
-											error(`{module.chunkname or currentChunkname}:{currentLine()}: stack overflow`, 0)
-										end
-										envStackTop += 1
-										envStack[envStackTop] = envCell
-										stack[a] = runInner(module, proto, upvals, envCell, stack, 1, a + 1)
-										envStack[envStackTop] = nil
-										envStackTop -= 1
+								if op == o_add_gettablek then
+									-- @opcode 170 add_gettablek
+									linePc = pc
+									stack[a] = stack[insB[pc]] + stack[insC[pc]][insAux[pc]]
+									-- @endopcode
+								elseif op == o_mulnumk then
+									-- @opcode 11 mulnumk
+									stack[a] = stack[insB[pc]] * insC[pc]
+									-- @endopcode
+								elseif op == o_jumpnumifnoteqk then
+									-- @opcode 46 jumpnumifnoteqk
+									if not (stack[insB[pc]] == insC[pc]) then pc += insJump[pc] end
+									-- @endopcode
+								elseif op == o_subk_callself1 then
+									-- @opcode 151 subk_callself1
+									linePc = pc
+									stack[a + 1] = stack[insB[pc]] - insC[pc]
+									callDepth += 1
+									if callDepth > MAX_CALL_DEPTH then
 										callDepth -= 1
-										lineTable = insLine
-										currentEnvCell = envCell
-										-- @endopcode
-									elseif op == o_mulnum then
-										-- @opcode 10 mulnum
-										stack[a] = stack[insB[pc]] * stack[insC[pc]]
-										-- @endopcode
-									elseif op == o_sub_gettablek then
-										-- @opcode 131 sub_gettablek
-										linePc = pc
-										stack[a] = stack[insB[pc]] - stack[insC[pc]][insAux[pc]]
-										-- @endopcode
-									else
-										linePc = pc
-										error(`Lamia VM: unhandled opcode {op} ('{Constants.OP_NAME[op]}') at pc {pc}`)
+										error(`{module.chunkname or currentChunkname}:{currentLine()}: stack overflow`, 0)
 									end
+									envStackTop += 1
+									envStack[envStackTop] = envCell
+									stack[a] = runInner(module, proto, upvals, envCell, stack, 1, a + 1)
+									envStack[envStackTop] = nil
+									envStackTop -= 1
+									callDepth -= 1
+									lineTable = insLine
+									currentEnvCell = envCell
+									-- @endopcode
+								elseif op == o_mulnum then
+									-- @opcode 10 mulnum
+									stack[a] = stack[insB[pc]] * stack[insC[pc]]
+									-- @endopcode
+								elseif op == o_sub_gettablek then
+									-- @opcode 131 sub_gettablek
+									linePc = pc
+									stack[a] = stack[insB[pc]] - stack[insC[pc]][insAux[pc]]
+									-- @endopcode
+								elseif op == o_getupval_move then
+									-- @opcode 127 getupval_move
+									local uv = upvals[insB[pc]]
+									stack[a] = uv[1][uv[2]]
+									stack[insC[pc]] = stack[insAux[pc]]
+									-- @endopcode
 								else
-									if op == o_getupval_move then
-										-- @opcode 127 getupval_move
-										local uv = upvals[insB[pc]]
-										stack[a] = if uv.closed then uv.value else uv.stack[uv.index]
-										stack[insC[pc]] = stack[insAux[pc]]
-										-- @endopcode
-									elseif op == o_eq then
+									linePc = pc
+									error(`Lamia VM: unhandled opcode {op} ('{Constants.OP_NAME[op]}') at pc {pc}`)
+								end
+							end
+						else
+							if op < 92 then
+								if op < 85 then
+									if op == o_eq then
 										-- @opcode 70 eq
 										linePc = pc
 										stack[a] = stack[insB[pc]] == stack[insC[pc]]
@@ -1783,16 +1798,7 @@ function Vm.runProtoInner(
 										stack[a + 1] = stack[insC[pc]]
 										stack[a + 2] = stack[insAux[pc]]
 										-- @endopcode
-									else
-										linePc = pc
-										error(`Lamia VM: unhandled opcode {op} ('{Constants.OP_NAME[op]}') at pc {pc}`)
-									end
-								end
-							end
-						else
-							if op < 99 then
-								if op < 89 then
-									if op == o_gettable_jlt then
+									elseif op == o_gettable_jlt then
 										-- @opcode 138 gettable_jlt
 										linePc = pc
 										if not (stack[a] < stack[insB[pc]][stack[insC[pc]]]) then pc += insJump[pc] end
@@ -1813,7 +1819,12 @@ function Vm.runProtoInner(
 											list[startIndex + i - 1] = stack[b + i - 1]
 										end
 										-- @endopcode
-									elseif op == o_self then
+									else
+										linePc = pc
+										error(`Lamia VM: unhandled opcode {op} ('{Constants.OP_NAME[op]}') at pc {pc}`)
+									end
+								else
+									if op == o_self then
 										-- @opcode 89 self
 										linePc = pc
 										local obj = stack[insB[pc]]
@@ -1853,34 +1864,36 @@ function Vm.runProtoInner(
 										local k = insAux[pc]
 										stack[a] = stack[insB[pc]][k] * stack[insC[pc]][k]
 										-- @endopcode
+									elseif op == o_forloop then
+										-- @opcode 36 forloop
+										local step = stack[a + 2]
+										local index = stack[a] + step
+										local limit = stack[a + 1]
+										local cont = if step >= 0 then index <= limit else index >= limit
+										if cont then
+											stack[a] = index
+											stack[a + 3] = index
+											pc += insJump[pc]
+										end
+										-- @endopcode
+									elseif op == o_divnum then
+										-- @opcode 19 divnum
+										stack[a] = stack[insB[pc]] / stack[insC[pc]]
+										-- @endopcode
+									elseif op == o_gettablek_mul then
+										-- @opcode 133 gettablek_mul
+										linePc = pc
+										stack[a] = stack[insB[pc]][insAux[pc]] * stack[insC[pc]]
+										-- @endopcode
 									else
 										linePc = pc
 										error(`Lamia VM: unhandled opcode {op} ('{Constants.OP_NAME[op]}') at pc {pc}`)
 									end
-								else
-									if op < 94 then
-										if op == o_forloop then
-											-- @opcode 36 forloop
-											local step = stack[a + 2]
-											local index = stack[a] + step
-											local limit = stack[a + 1]
-											local cont = if step >= 0 then index <= limit else index >= limit
-											if cont then
-												stack[a] = index
-												stack[a + 3] = index
-												pc += insJump[pc]
-											end
-											-- @endopcode
-										elseif op == o_divnum then
-											-- @opcode 19 divnum
-											stack[a] = stack[insB[pc]] / stack[insC[pc]]
-											-- @endopcode
-										elseif op == o_gettablek_mul then
-											-- @opcode 133 gettablek_mul
-											linePc = pc
-											stack[a] = stack[insB[pc]][insAux[pc]] * stack[insC[pc]]
-											-- @endopcode
-										elseif op == o_lt then
+								end
+							else
+								if op < 106 then
+									if op < 98 then
+										if op == o_lt then
 											-- @opcode 68 lt
 											linePc = pc
 											stack[a] = stack[insB[pc]] < stack[insC[pc]]
@@ -1892,12 +1905,7 @@ function Vm.runProtoInner(
 											stack[a] = t[insC[pc]]
 											stack[a + 1] = t[insAux[pc]]
 											-- @endopcode
-										else
-											linePc = pc
-											error(`Lamia VM: unhandled opcode {op} ('{Constants.OP_NAME[op]}') at pc {pc}`)
-										end
-									else
-										if op == o_divnumk then
+										elseif op == o_divnumk then
 											-- @opcode 20 divnumk
 											stack[a] = stack[insB[pc]] / insC[pc]
 											-- @endopcode
@@ -1918,21 +1926,17 @@ function Vm.runProtoInner(
 											linePc = pc
 											stack[a] = stack[insB[pc]] % insC[pc]
 											-- @endopcode
-										elseif op == o_jumpifnotgek then
-											-- @opcode 61 jumpifnotgek
-											linePc = pc
-											if not (stack[insB[pc]] >= insC[pc]) then pc += insJump[pc] end
-											-- @endopcode
 										else
 											linePc = pc
 											error(`Lamia VM: unhandled opcode {op} ('{Constants.OP_NAME[op]}') at pc {pc}`)
 										end
-									end
-								end
-							else
-								if op < 119 then
-									if op < 106 then
-										if op == o_gt then
+									else
+										if op == o_jumpifnotgek then
+											-- @opcode 61 jumpifnotgek
+											linePc = pc
+											if not (stack[insB[pc]] >= insC[pc]) then pc += insJump[pc] end
+											-- @endopcode
+										elseif op == o_gt then
 											-- @opcode 72 gt
 											linePc = pc
 											stack[a] = stack[insB[pc]] > stack[insC[pc]]
@@ -1942,14 +1946,15 @@ function Vm.runProtoInner(
 											linePc = pc
 											local iterand = stack[a]
 											if type(iterand) ~= "function" then
-												local mt = getmetatable(iterand :: any)
-												if mt and (mt :: any).__iter then
-													local f, s, c = (mt :: any).__iter(iterand)
+												local mt = getmetatable(iterand)
+												local iterFn: ClosureFn? = if mt ~= nil then mt.__iter else nil
+												if iterFn ~= nil then
+													local f, s, c = iterFn(iterand)
 													lineTable = insLine
 													stack[a] = f
 													stack[a + 1] = s
 													stack[a + 2] = c
-												elseif mt and (mt :: any).__call then
+												elseif mt and mt.__call then
 												elseif type(iterand) == "table" then
 													stack[a] = next
 													stack[a + 1] = iterand
@@ -1988,8 +1993,10 @@ function Vm.runProtoInner(
 											linePc = pc
 											error(`Lamia VM: unhandled opcode {op} ('{Constants.OP_NAME[op]}') at pc {pc}`)
 										end
-									else
-										if op < 112 then
+									end
+								else
+									if op < 126 then
+										if op < 113 then
 											if op == o_len then
 												-- @opcode 93 len
 												linePc = pc
@@ -2002,11 +2009,7 @@ function Vm.runProtoInner(
 											elseif op == o_setupval then
 												-- @opcode 88 setupval
 												local uv = upvals[insB[pc]]
-												if uv.closed then
-													uv.value = stack[a]
-												else
-													uv.stack[uv.index] = stack[a]
-												end
+												uv[1][uv[2]] = stack[a]
 												-- @endopcode
 											elseif op == o_le then
 												-- @opcode 69 le
@@ -2023,74 +2026,70 @@ function Vm.runProtoInner(
 												linePc = pc
 												stack[a][stack[insB[pc]]] = stack[insC[pc]] - stack[insAux[pc]]
 												-- @endopcode
+											elseif op == o_powk then
+												-- @opcode 30 powk
+												linePc = pc
+												stack[a] = stack[insB[pc]] ^ insC[pc]
+												-- @endopcode
 											else
 												linePc = pc
 												error(`Lamia VM: unhandled opcode {op} ('{Constants.OP_NAME[op]}') at pc {pc}`)
 											end
 										else
-											if op == o_powk then
-												-- @opcode 30 powk
-												linePc = pc
-												stack[a] = stack[insB[pc]] ^ insC[pc]
-												-- @endopcode
-											elseif op == o_subnum then
-												-- @opcode 6 subnum
-												stack[a] = stack[insB[pc]] - stack[insC[pc]]
-												-- @endopcode
-											elseif op == o_jumpnumifnotltk then
-												-- @opcode 44 jumpnumifnotltk
-												if not (stack[insB[pc]] < insC[pc]) then pc += insJump[pc] end
-												-- @endopcode
-											elseif op == o_concat then
-												-- @opcode 90 concat
-												linePc = pc
-												local acc = stack[insB[pc]]
-												for i = insB[pc] + 1, insC[pc] do
-													acc ..= stack[i]
-												end
-												stack[a] = acc
-												-- @endopcode
-											elseif op == o_callnative0 then
-												-- @opcode 98 callnative0
-												linePc = pc
-												local c = insC[pc]
-												if c == 2 then
-													stack[a] = stack[a]()
-												elseif c == 1 then
-													stack[a]()
-												elseif c == 3 then
-													stack[a], stack[a + 1] = stack[a]()
-												elseif c == 4 then
-													stack[a], stack[a + 1], stack[a + 2] = stack[a]()
-												elseif c == 5 then
-													stack[a], stack[a + 1], stack[a + 2], stack[a + 3] = stack[a]()
+											if op < 119 then
+												if op == o_subnum then
+													-- @opcode 6 subnum
+													stack[a] = stack[insB[pc]] - stack[insC[pc]]
+													-- @endopcode
+												elseif op == o_jumpnumifnotltk then
+													-- @opcode 44 jumpnumifnotltk
+													if not (stack[insB[pc]] < insC[pc]) then pc += insJump[pc] end
+													-- @endopcode
+												elseif op == o_concat then
+													-- @opcode 90 concat
+													linePc = pc
+													local acc = stack[insB[pc]]
+													for i = insB[pc] + 1, insC[pc] do
+														acc ..= stack[i]
+													end
+													stack[a] = acc
+													-- @endopcode
+												elseif op == o_callnative0 then
+													-- @opcode 98 callnative0
+													linePc = pc
+													local c = insC[pc]
+													if c == 2 then
+														stack[a] = stack[a]()
+													elseif c == 1 then
+														stack[a]()
+													elseif c == 3 then
+														stack[a], stack[a + 1] = stack[a]()
+													elseif c == 4 then
+														stack[a], stack[a + 1], stack[a + 2] = stack[a]()
+													elseif c == 5 then
+														stack[a], stack[a + 1], stack[a + 2], stack[a + 3] = stack[a]()
+													else
+														local rets = table.pack(stack[a]())
+														local resultCount = if c == 0 then rets.n else c - 1
+														for i = 1, resultCount do stack[a + i - 1] = rets[i] end
+														if c == 0 then top = a + resultCount end
+													end
+													lineTable = insLine
+													-- @endopcode
+												elseif op == o_pow then
+													-- @opcode 29 pow
+													linePc = pc
+													stack[a] = stack[insB[pc]] ^ stack[insC[pc]]
+													-- @endopcode
+												elseif op == o_eqnum then
+													-- @opcode 64 eqnum
+													stack[a] = stack[insB[pc]] == stack[insC[pc]]
+													-- @endopcode
 												else
-													local rets = table.pack(stack[a]())
-													local resultCount = if c == 0 then rets.n else c - 1
-													for i = 1, resultCount do stack[a + i - 1] = rets[i] end
-													if c == 0 then top = a + resultCount end
+													linePc = pc
+													error(`Lamia VM: unhandled opcode {op} ('{Constants.OP_NAME[op]}') at pc {pc}`)
 												end
-												lineTable = insLine
-												-- @endopcode
-											elseif op == o_pow then
-												-- @opcode 29 pow
-												linePc = pc
-												stack[a] = stack[insB[pc]] ^ stack[insC[pc]]
-												-- @endopcode
-											elseif op == o_eqnum then
-												-- @opcode 64 eqnum
-												stack[a] = stack[insB[pc]] == stack[insC[pc]]
-												-- @endopcode
 											else
-												linePc = pc
-												error(`Lamia VM: unhandled opcode {op} ('{Constants.OP_NAME[op]}') at pc {pc}`)
-											end
-										end
-									end
-								else
-									if op < 141 then
-										if op < 129 then
-											if op < 124 then
 												if op == o_modnumk then
 													-- @opcode 16 modnumk
 													stack[a] = stack[insB[pc]] % insC[pc]
@@ -2123,12 +2122,7 @@ function Vm.runProtoInner(
 													-- @opcode 15 modnum
 													stack[a] = stack[insB[pc]] % stack[insC[pc]]
 													-- @endopcode
-												else
-													linePc = pc
-													error(`Lamia VM: unhandled opcode {op} ('{Constants.OP_NAME[op]}') at pc {pc}`)
-												end
-											else
-												if op == o_jumpnumifnotne then
+												elseif op == o_jumpnumifnotne then
 													-- @opcode 41 jumpnumifnotne
 													if not (stack[insB[pc]] ~= stack[insC[pc]]) then pc += insJump[pc] end
 													-- @endopcode
@@ -2143,7 +2137,16 @@ function Vm.runProtoInner(
 														pc += insJump[pc]
 													end
 													-- @endopcode
-												elseif op == o_jumpnumifnotlek then
+												else
+													linePc = pc
+													error(`Lamia VM: unhandled opcode {op} ('{Constants.OP_NAME[op]}') at pc {pc}`)
+												end
+											end
+										end
+									else
+										if op < 140 then
+											if op < 133 then
+												if op == o_jumpnumifnotlek then
 													-- @opcode 45 jumpnumifnotlek
 													if not (stack[insB[pc]] <= insC[pc]) then pc += insJump[pc] end
 													-- @endopcode
@@ -2156,20 +2159,14 @@ function Vm.runProtoInner(
 													-- @opcode 97 duptable
 													stack[a] = table.clone(insAux[pc])
 													-- @endopcode
-												else
-													linePc = pc
-													error(`Lamia VM: unhandled opcode {op} ('{Constants.OP_NAME[op]}') at pc {pc}`)
-												end
-											end
-										else
-											if op < 135 then
-												if op == o_closeupvals then
+												elseif op == o_closeupvals then
 													-- @opcode 110 closeupvals
 													if openUpvals ~= nil then
 														for reg, cell in openUpvals do
 															if reg >= a then
-																cell.value = stack[reg]
-																cell.closed = true
+																cell[3] = stack[reg]
+																cell[1] = cell
+																cell[2] = 3
 																openUpvals[reg] = nil
 															end
 														end
@@ -2204,7 +2201,12 @@ function Vm.runProtoInner(
 													-- @opcode 92 not
 													stack[a] = not stack[insB[pc]]
 													-- @endopcode
-												elseif op == o_jumpnumifnotge then
+												else
+													linePc = pc
+													error(`Lamia VM: unhandled opcode {op} ('{Constants.OP_NAME[op]}') at pc {pc}`)
+												end
+											else
+												if op == o_jumpnumifnotge then
 													-- @opcode 43 jumpnumifnotge
 													if not (stack[insB[pc]] >= stack[insC[pc]]) then pc += insJump[pc] end
 													-- @endopcode
@@ -2212,12 +2214,7 @@ function Vm.runProtoInner(
 													-- @opcode 12 muladdnumk
 													stack[a] = stack[a] + stack[insB[pc]] * insC[pc]
 													-- @endopcode
-												else
-													linePc = pc
-													error(`Lamia VM: unhandled opcode {op} ('{Constants.OP_NAME[op]}') at pc {pc}`)
-												end
-											else
-												if op == o_jumpnumifnotlt then
+												elseif op == o_jumpnumifnotlt then
 													-- @opcode 38 jumpnumifnotlt
 													if not (stack[insB[pc]] < stack[insC[pc]]) then pc += insJump[pc] end
 													-- @endopcode
@@ -2285,21 +2282,19 @@ function Vm.runProtoInner(
 														end
 													end
 													-- @endopcode
-												elseif op == o_idiv then
-													-- @opcode 25 idiv
-													linePc = pc
-													stack[a] = stack[insB[pc]] // stack[insC[pc]]
-													-- @endopcode
 												else
 													linePc = pc
 													error(`Lamia VM: unhandled opcode {op} ('{Constants.OP_NAME[op]}') at pc {pc}`)
 												end
 											end
-										end
-									else
-										if op < 153 then
+										else
 											if op < 147 then
-												if op == o_getimport3 then
+												if op == o_idiv then
+													-- @opcode 25 idiv
+													linePc = pc
+													stack[a] = stack[insB[pc]] // stack[insC[pc]]
+													-- @endopcode
+												elseif op == o_getimport3 then
 													-- @opcode 86 getimport3
 													linePc = pc
 													stack[a] = envCell[1][insB[pc]][insC[pc]][insAux[pc]]
@@ -2353,73 +2348,6 @@ function Vm.runProtoInner(
 													-- @opcode 28 pownumk
 													stack[a] = stack[insB[pc]] ^ insC[pc]
 													-- @endopcode
-												else
-													linePc = pc
-													error(`Lamia VM: unhandled opcode {op} ('{Constants.OP_NAME[op]}') at pc {pc}`)
-												end
-											end
-										else
-											if op < 159 then
-												if op == o_loadnil then
-													-- @opcode 82 loadnil
-													stack[a] = nil
-													-- @endopcode
-												elseif op == o_loadbool then
-													-- @opcode 94 loadbool
-													stack[a] = insB[pc] ~= 0
-													-- @endopcode
-												elseif op == o_loadk then
-													-- @opcode 80 loadk
-													stack[a] = insC[pc]
-													-- @endopcode
-												elseif op == o_loadkx then
-													-- @opcode 165 loadkx
-													stack[a] = insAux[pc]
-													-- @endopcode
-												elseif op == o_getglobalx then
-													-- @opcode 164 getglobalx
-													linePc = pc
-													local currentEnv = envCell[1]
-													if initialEnv == nil then initialEnv = currentEnv end
-													stack[a] = currentEnv[insAux[pc]]
-													-- @endopcode
-												elseif op == o_setglobalx then
-													-- @opcode 166 setglobalx
-													linePc = pc
-													envCell[1][insAux[pc]] = stack[a]
-													-- @endopcode
-												else
-													linePc = pc
-													error(`Lamia VM: unhandled opcode {op} ('{Constants.OP_NAME[op]}') at pc {pc}`)
-												end
-											else
-												if op == o_gettablekx then
-													-- @opcode 163 gettablekx
-													linePc = pc
-													stack[a] = stack[insB[pc]][insAux[pc]]
-													-- @endopcode
-												elseif op == o_settablekx then
-													-- @opcode 168 settablekx
-													linePc = pc
-													stack[insB[pc]][insAux[pc]] = stack[a]
-													-- @endopcode
-												elseif op == o_selfx then
-													-- @opcode 169 selfx
-													linePc = pc
-													local obj = stack[insB[pc]]
-													stack[a + 1] = obj
-													stack[a] = obj[insAux[pc]]
-													-- @endopcode
-												elseif op == o_getimportx then
-													-- @opcode 167 getimportx
-													linePc = pc
-													stack[a] = envCell[1][insB[pc]][insAux[pc]]
-													-- @endopcode
-												elseif op == o_gettablen2 then
-													-- @opcode 123 gettablen2
-													linePc = pc
-													stack[a] = stack[insB[pc]][insC[pc]][insAux[pc]]
-													-- @endopcode
 												elseif op == o_nop then
 													-- @opcode 118 nop
 													
@@ -2451,7 +2379,8 @@ function Vm.runProtoInner(
 		end
 	end
 end
-runInner = Vm.runProtoInner
+Vm.runProtoInner = runInner
 
 return Vm
+
 
