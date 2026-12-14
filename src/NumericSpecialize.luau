@@ -1,6 +1,8 @@
 --!strict
+--!native
 
 local IR = require("./IR")
+local TypeInfo = require("./TypeInfo")
 
 type Module = IR.Module
 type Proto = IR.Proto
@@ -198,7 +200,7 @@ end
 
 local NATIVE_CALL: { [string]: boolean } = { callnative0 = true, callnative1 = true, callnative2 = true, callnative3 = true }
 
-local function transfer(module: Module, proto: Proto, insn: Insn, input: Bits, words: number, captured: Bits, hasCaptured: boolean): (Bits, string?)
+local function transfer(module: Module, proto: Proto, insn: Insn, input: Bits, words: number, captured: Bits, hasCaptured: boolean, trustTypes: boolean): (Bits, string?)
 	local output = input
 	local op = insn.op
 	local a, b, c = insn.a, insn.b, insn.c
@@ -250,9 +252,15 @@ local function transfer(module: Module, proto: Proto, insn: Insn, input: Bits, w
 	elseif op == "call" or op == "callinternal" or op == "callself" then
 		if c == 0 then output = setRange(output, a, proto.maxstack - 1, false)
 		elseif (c :: number) > 1 then output = setRange(output, a, (a :: number) + (c :: number) - 2, false) end
+		if trustTypes and c == 2 and TypeInfo.isNumeric(insn.typeHint) then
+			output = set(output, a, true)
+		end
 	elseif NATIVE_CALL[op] then
 		if c == 0 then output = setRange(output, a, proto.maxstack - 1, false)
 		elseif (c :: number) > 1 then output = setRange(output, a, (a :: number) + (c :: number) - 2, false) end
+		if trustTypes and c == 2 and TypeInfo.isNumeric(insn.typeHint) then
+			output = set(output, a, true)
+		end
 	elseif op == "newvararg" then
 		output = setRange(output, a, if b == 0 then proto.maxstack - 1 else (a :: number) + (b :: number) - 2, false)
 	elseif op == "forprep" then
@@ -269,14 +277,29 @@ local function transfer(module: Module, proto: Proto, insn: Insn, input: Bits, w
 		output = setRange(output, a, (a :: number) + 2, false)
 	elseif op == "forgloop1" then
 		output = setRange(output, (a :: number) + 2, (a :: number) + 3, false)
+		local hints = insn.loopTypeHints
+		if trustTypes and hints ~= nil and TypeInfo.isNumeric(hints[1]) then
+			output = set(output, (a :: number) + 3, true)
+		end
 	elseif op == "forgloop2" then
 		output = setRange(output, (a :: number) + 2, (a :: number) + 4, false)
+		local hints = insn.loopTypeHints
+		if trustTypes and hints ~= nil then
+			if TypeInfo.isNumeric(hints[1]) then output = set(output, (a :: number) + 3, true) end
+			if TypeInfo.isNumeric(hints[2]) then output = set(output, (a :: number) + 4, true) end
+		end
 	elseif op == "forgloop" then
 		output = setRange(output, (a :: number) + 2, (a :: number) + 2 + (insn.aux :: number), false)
+		local hints = insn.loopTypeHints
+		if trustTypes and hints ~= nil then
+			for i = 1, (insn.aux :: number) do
+				if TypeInfo.isNumeric(hints[i]) then output = set(output, (a :: number) + 2 + i, true) end
+			end
+		end
 	elseif op == "len" then
 		output = set(output, a, true)
 	elseif DEFINES_A[op] then
-		output = set(output, a, false)
+		output = set(output, a, trustTypes and TypeInfo.isNumeric(insn.typeHint))
 	end
 
 	if hasCaptured and MAY_REENTER[op] and not safe then
@@ -297,7 +320,7 @@ for _, replacements in { ARITH, ARITH_K, COMPARE, BRANCH_COMPARE, BRANCH_COMPARE
 	for op in replacements do CANDIDATE[op] = true end
 end
 
-function NumericSpecialize.optimize(module: Module, proto: Proto)
+function NumericSpecialize.optimize(module: Module, proto: Proto, trustTypesOpt: boolean?)
 	local code = proto.code
 	local count = #code
 	if count == 0 then return end
@@ -306,6 +329,7 @@ function NumericSpecialize.optimize(module: Module, proto: Proto)
 		if CANDIDATE[insn.op] then needed = true; break end
 	end
 	if not needed then return end
+	local trustTypes = trustTypesOpt == true or proto.isChecked == true
 	local words = math.max(1, math.ceil(proto.maxstack / 32))
 	local captured = capturedBits(module, proto, words)
 	local hasCaptured = false
@@ -319,11 +343,11 @@ function NumericSpecialize.optimize(module: Module, proto: Proto)
 	local indexOf = targetIndex(code)
 
 	local function targetOf(insn: Insn): number?
-		local ref = (insn :: any)._tref
+		local ref = insn._tref
 		return if ref ~= nil then indexOf[ref] else insn.target
 	end
 
-	local leaders: { [number]: boolean } = table.create(count, false) :: any
+	local leaders: { boolean } = table.create(count, false :: boolean)
 	leaders[1] = true
 	for pc, insn in code do
 		local op = insn.op
@@ -339,7 +363,7 @@ function NumericSpecialize.optimize(module: Module, proto: Proto)
 	end
 	local starts: { number } = {}
 	local finishes: { number } = {}
-	local blockOf: { number } = table.create(count) :: any
+	local blockOf: { number } = table.create(count, 0)
 	local blockCount = 0
 	for pc = 1, count do
 		if leaders[pc] then
@@ -351,13 +375,21 @@ function NumericSpecialize.optimize(module: Module, proto: Proto)
 	end
 	finishes[blockCount] = count
 
-	local incoming: { [number]: Bits } = table.create(blockCount) :: any
-	local queued: { [number]: boolean } = table.create(blockCount, false) :: any
+	local incoming: { [number]: Bits } = {}
+	local queued: { boolean } = table.create(blockCount, false :: boolean)
 	local pending = 1
 	local lowest = 1
 	local currentBlock = 0
-	local replacements: { [number]: string } = table.create(count) :: any
-	incoming[1] = empty(words)
+	local replacements: { [number]: string } = {}
+	local entryBits = empty(words)
+	if trustTypes and proto.paramTypes ~= nil then
+		for i = 1, proto.numparams do
+			if TypeInfo.isNumeric(proto.paramTypes[i]) then
+				entryBits = set(entryBits, i - 1, true)
+			end
+		end
+	end
+	incoming[1] = entryBits
 	queued[1] = true
 
 	local function enqueue(block: number)
@@ -401,7 +433,7 @@ function NumericSpecialize.optimize(module: Module, proto: Proto)
 				local last = finishes[block]
 				for pc = starts[block], last do
 					local specialized: string?
-					output, specialized = transfer(module, proto, code[pc], output, words, captured, hasCaptured)
+					output, specialized = transfer(module, proto, code[pc], output, words, captured, hasCaptured, trustTypes)
 					replacements[pc] = specialized
 				end
 				local insn = code[last]
@@ -409,8 +441,40 @@ function NumericSpecialize.optimize(module: Module, proto: Proto)
 					if ALWAYS_JUMP[insn.op] then
 						merge(targetOf(insn), output, true)
 					elseif CONDITIONAL_JUMP[insn.op] then
-						merge(targetOf(insn), output, true)
-						merge(last + 1, output, false)
+						-- Sound control-flow narrowing for `if type(r) == "number" then`
+						local narrowedReg: number? = nil
+						local narrowFallthrough = false
+						if trustTypes and (insn.op == "jumpifnoteqk" or insn.op == "jumpifnotnek")
+							and module.constants[insn.c :: number] == "number"
+							and last >= starts[block] + 2 then
+							local callInsn = code[last - 1]
+							if (callInsn.op == "call" or callInsn.op == "callnative1")
+								and callInsn.a == insn.b and callInsn.b == 2 and callInsn.c == 2 then
+								local fnLoad = code[last - 2]
+								local argMove: Insn? = nil
+								if fnLoad.op == "move" and fnLoad.a == (callInsn.a :: number) + 1 and last >= starts[block] + 3 then
+									argMove = fnLoad
+									fnLoad = code[last - 3]
+								end
+								if fnLoad.op == "getglobal" and fnLoad.a == callInsn.a
+									and (module.constants[fnLoad.aux :: number] == "type" or module.constants[fnLoad.aux :: number] == "typeof") then
+									narrowedReg = if argMove ~= nil then argMove.b else (callInsn.a :: number) + 1
+									narrowFallthrough = insn.op == "jumpifnoteqk"
+								end
+							end
+						end
+						if narrowedReg ~= nil and not has(captured, narrowedReg) then
+							if narrowFallthrough then
+								merge(targetOf(insn), output, false)
+								merge(last + 1, set(output, narrowedReg, true), true)
+							else
+								merge(targetOf(insn), set(clone(output, words), narrowedReg, true), true)
+								merge(last + 1, output, true)
+							end
+						else
+							merge(targetOf(insn), output, true)
+							merge(last + 1, output, false)
+						end
 					else
 						merge(last + 1, output, true)
 					end

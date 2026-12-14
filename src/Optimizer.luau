@@ -1,4 +1,5 @@
 --!strict
+--!native
 
 local IR = require("./IR")
 local Sccp = require("./Sccp")
@@ -6,6 +7,7 @@ local DeadStore = require("./DeadStore")
 local NumericSpecialize = require("./NumericSpecialize")
 local ConstantPool = require("./ConstantPool")
 local FuseISA = require("./FuseISA")
+local SsaOpt = require("./SsaOpt")
 
 type Module = IR.Module
 type Proto = IR.Proto
@@ -28,6 +30,8 @@ export type Options = {
 	comparisonJumps: boolean?,
 	numericSpecialize: boolean?,
 	fuseISA: boolean?,
+	ssaOpt: boolean?,
+	trustTypes: boolean?,
 }
 
 local Optimizer = {}
@@ -260,8 +264,7 @@ end
 local function linkTargets(code: { Insn })
 	for _, insn in code do
 		if insn.target then
-			local anyInsn = insn :: any
-			anyInsn._tref = code[insn.target]
+			insn._tref = code[insn.target]
 		end
 	end
 end
@@ -272,16 +275,15 @@ local function relinkTargets(code: { Insn })
 		indexOf[insn] = i
 	end
 	for _, insn in code do
-		local anyInsn = insn :: any
-		local ref = anyInsn._tref
+		local ref = insn._tref
 		if ref ~= nil then
 			insn.target = indexOf[ref]
-			anyInsn._tref = nil
+			insn._tref = nil
 		end
 	end
 end
 
-local ARITH_FOLD: { [string]: (any, any) -> any } = {
+local ARITH_FOLD: { [string]: (number, number) -> number } = {
 	add = function(a, b) return a + b end,
 	sub = function(a, b) return a - b end,
 	mul = function(a, b) return a * b end,
@@ -295,7 +297,7 @@ local ARITHK_BASE: { [string]: string } = {
 	idivk = "idiv", modk = "mod", powk = "pow",
 }
 
-local function loadValue(module: Module, insn: Insn): (boolean, any)
+local function loadValue(module: Module, insn: Insn): (boolean, IR.Constant)
 	if insn.op == "loadn" then
 		return true, insn.c :: number
 	elseif insn.op == "loadk" then
@@ -307,7 +309,7 @@ local function loadValue(module: Module, insn: Insn): (boolean, any)
 	return false, nil
 end
 
-local function setLoad(pool: ConstantPool.Pool, insn: Insn, value: any)
+local function setLoad(pool: ConstantPool.Pool, insn: Insn, value: IR.Constant)
 	insn.b = nil
 	insn.c = nil
 	insn.aux = nil
@@ -321,7 +323,7 @@ local function setLoad(pool: ConstantPool.Pool, insn: Insn, value: any)
 	end
 end
 
-local function foldable(value: any): boolean
+local function foldable(value: IR.Constant): boolean
 	local t = type(value)
 	return t == "number" or t == "string"
 end
@@ -408,7 +410,7 @@ local function passConstFold(module: Module, proto: Proto, pool: ConstantPool.Po
 					if l1.a == insn.b then
 						local ok1, x = loadValue(module, l1)
 						if ok1 then
-							local r: any = nil
+							local r: IR.Constant = nil
 							if op == "neg" and type(x) == "number" then
 								r = -x
 							elseif op == "len" and type(x) == "string" then
@@ -441,8 +443,9 @@ local function passDeadCode(proto: Proto)
 	end
 	local isTarget: { [Insn]: boolean } = {}
 	for _, insn in code do
-		if (insn :: any)._tref then
-			isTarget[(insn :: any)._tref] = true
+		local ref = insn._tref
+		if ref ~= nil then
+			isTarget[ref] = true
 		end
 	end
 	local out: { Insn } = {}
@@ -477,8 +480,8 @@ local function passLoopUnrollOnce(proto: Proto): boolean
 			local l2 = code[i - setupCount + 1]
 			local l3 = if unitStep then nil else code[i - 1]
 			local base = prep.a :: number
-			local Lref = (prep :: any)._tref
-			local L = nil
+			local Lref = prep._tref
+			local L: number? = nil
 			for j = i + 1, #code do
 				if code[j] == Lref then
 					L = j
@@ -487,6 +490,7 @@ local function passLoopUnrollOnce(proto: Proto): boolean
 			end
 			if
 				L ~= nil
+				and Lref ~= nil
 				and ((unitStep and Lref.op == "forloop1") or (not unitStep and Lref.op == "forloop"))
 				and l1.op == "loadn" and l1.a == base
 				and l2.op == "loadn" and l2.a == base + 1
@@ -496,8 +500,8 @@ local function passLoopUnrollOnce(proto: Proto): boolean
 				local B = l2.c :: number
 				local S = if unitStep then 1 else (l3 :: Insn).c :: number
 				local visible = base + if unitStep then 2 else 3
-				local bodyLo, bodyHi = i + 1, L :: number - 1
-				local values = {}
+				local bodyLo, bodyHi = i + 1, L - 1
+				local values: { number } = {}
 				local okCount = S ~= 0
 				if okCount then
 					local v = A
@@ -528,7 +532,7 @@ local function passLoopUnrollOnce(proto: Proto): boolean
 						bodySafe = false
 						break
 					end
-					local ref = (code[j] :: any)._tref
+					local ref = code[j]._tref
 					if ref ~= nil then
 						local inBody = ref == Lref
 						if not inBody then
@@ -564,11 +568,11 @@ local function passLoopUnrollOnce(proto: Proto): boolean
 						end
 						for idx = bodyLo, bodyHi do
 							local src = code[idx]
-							local ref = (src :: any)._tref
+							local ref = src._tref
 							if ref == Lref then
-								(cloneMap[src] :: any)._tref = copyEnd
+								cloneMap[src]._tref = copyEnd
 							elseif ref ~= nil and cloneMap[ref] then
-								(cloneMap[src] :: any)._tref = cloneMap[ref]
+								cloneMap[src]._tref = cloneMap[ref]
 							end
 						end
 						for _, c in clones do
@@ -581,11 +585,11 @@ local function passLoopUnrollOnce(proto: Proto): boolean
 						table.insert(newcode, code[j])
 					end
 					local setupSafe = true
-					local setup = { l1, l2 }
+					local setup: { Insn } = { l1, l2 }
 					if l3 ~= nil then table.insert(setup, l3) end
 					table.insert(setup, prep)
 					for _, insn in code do
-						local ref = (insn :: any)._tref
+						local ref = insn._tref
 						for _, s in setup do
 							if ref == s then setupSafe = false end
 						end
@@ -594,7 +598,7 @@ local function passLoopUnrollOnce(proto: Proto): boolean
 						for _, c in replacement do
 							table.insert(newcode, c)
 						end
-						for j = (L :: number) + 1, #code do
+						for j = L + 1, #code do
 							table.insert(newcode, code[j])
 						end
 						proto.code = newcode
@@ -641,7 +645,7 @@ local function isInlinable(proto: Proto): boolean
 		end
 		local t = insn.target
 		if t == nil then
-			local ref = (insn :: any)._tref
+			local ref = insn._tref
 			if ref ~= nil then
 				for kk, s in proto.code do
 					if s == ref then
@@ -709,7 +713,7 @@ local function passInternalCalls(proto: Proto)
 		elseif op == "call" then
 			if holdsSelf[a :: number] then
 				insn.op = "callself"
-			elseif holdsClosure[a :: number] or (insn :: any).__internal then
+			elseif holdsClosure[a :: number] or insn.__internal then
 				insn.op = "callinternal"
 			end
 			holdsClosure[a :: number] = nil
@@ -856,7 +860,7 @@ local function passCopyProp(module: Module, proto: Proto)
 	end
 	local isTarget: { [Insn]: boolean } = {}
 	for _, insn in code do
-		local target = (insn :: any)._tref
+		local target = insn._tref
 		if target ~= nil then isTarget[target] = true end
 	end
 
@@ -934,7 +938,7 @@ local function passNativeCalls(proto: Proto)
 	local code = proto.code
 	local isTarget: { [Insn]: boolean } = {}
 	for _, insn in code do
-		local target = (insn :: any)._tref
+		local target = insn._tref
 		if target ~= nil then isTarget[target] = true end
 	end
 
@@ -1004,8 +1008,8 @@ local function passInline(module: Module, proto: Proto)
 			local callee = protos[protoId]
 			do
 				local mv = insn
-				local call = nil
-				local callIdx = nil
+				local call: Insn? = nil
+				local callIdx: number? = nil
 				local base = mv.a :: number
 				for j = i + 1, math.min(#code, i + 1 + INLINE_MAX_INSNS) do
 					local cand = code[j]
@@ -1023,6 +1027,7 @@ local function passInline(module: Module, proto: Proto)
 				end
 				if
 					call ~= nil
+					and callIdx ~= nil
 					and (call.b :: number) >= 1 and (call.c :: number) >= 1
 				then
 					local nargs = (call.b :: number) - 1
@@ -1039,13 +1044,13 @@ local function passInline(module: Module, proto: Proto)
 								if s.target ~= nil then
 									return s.target
 								end
-								local ref = (s :: any)._tref
+								local ref = s._tref
 								if ref ~= nil then
 									return ccIndexOf[ref]
 								end
 								return nil
 							end
-							local clones: { Insn } = table.create(#cc)
+							local clones: { Insn } = {}
 							local endLabel: Insn = { op = "nop" }
 							for k, src in cc do
 								if src.op == "return" then
@@ -1059,13 +1064,15 @@ local function passInline(module: Module, proto: Proto)
 										aux = src.aux,
 										note = src.note,
 										line = src.line,
+										typeHint = src.typeHint,
+										pureRecord = src.pureRecord,
 									}
 								end
 							end
 							for k, src in cc do
 								local t = calleeTarget(src)
 								if t ~= nil then
-									(clones[k] :: any)._tref = clones[t]
+									clones[k]._tref = clones[t]
 								end
 							end
 							local returnHead: { [number]: Insn } = {}
@@ -1088,8 +1095,7 @@ local function passInline(module: Module, proto: Proto)
 									for m = n, nresults - 1 do
 										table.insert(body, { op = "loadnil", a = base + m, line = src.line })
 									end
-									local jmp: Insn = { op = "jump", line = src.line }
-									;(jmp :: any)._tref = endLabel
+									local jmp: Insn = { op = "jump", line = src.line, _tref = endLabel }
 									table.insert(body, jmp)
 								else
 									table.insert(body, clones[k])
@@ -1098,14 +1104,21 @@ local function passInline(module: Module, proto: Proto)
 							for kk, s2 in cc do
 								local t2 = calleeTarget(s2)
 								if t2 ~= nil and returnHead[t2] ~= nil then
-									(clones[kk] :: any)._tref = returnHead[t2]
+									clones[kk]._tref = returnHead[t2]
 								end
 							end
 							table.insert(body, endLabel)
-							local ci = callIdx :: number
+							local ci: number = callIdx
+							-- The callee move and the call stay as nop labels: jumps may
+							-- target them (e.g. a loop whose body starts at the move), and
+							-- a jump to the call now falls into the inlined body.
+							for _, dead in { code[i], code[ci] } do
+								dead.op = "nop"
+								dead.a, dead.b, dead.c, dead.aux, dead.target = nil, nil, nil, nil, nil
+								dead.__internal = nil
+							end
 							local newcode: { Insn } = {}
-							for j = 1, i - 1 do table.insert(newcode, code[j]) end
-							for j = i + 1, ci - 1 do table.insert(newcode, code[j]) end
+							for j = 1, ci do table.insert(newcode, code[j]) end
 							for _, c in body do table.insert(newcode, c) end
 							for j = ci + 1, #code do table.insert(newcode, code[j]) end
 							proto.code = newcode
@@ -1138,25 +1151,24 @@ local function passJumpThread(proto: Proto)
 		indexOf[insn] = i
 	end
 	for i, insn in code do
-		local anyInsn = insn :: any
-		local orig = anyInsn._tref
+		local orig = insn._tref
 		if orig ~= nil and not LOOP_PREP_OPS[insn.op] then
 			if orig.op == "jump" then
 				local seen: { [Insn]: boolean } = {}
-				local dest = orig
+				local dest: Insn? = orig
 				while dest ~= nil and dest.op == "jump" and not seen[dest] do
 					seen[dest] = true
-					dest = (dest :: any)._tref
+					dest = dest._tref
 				end
 				if dest ~= nil and dest ~= orig then
-					anyInsn._tref = dest
+					insn._tref = dest
 				end
 			end
 			if insn.op == "jump" then
-				local tgt = anyInsn._tref
+				local tgt = insn._tref
 				if tgt ~= nil and indexOf[tgt] == i + 1 then
 					insn.op = "nop"
-					anyInsn._tref = nil
+					insn._tref = nil
 				end
 			end
 		end
@@ -1185,13 +1197,13 @@ local function passComparisonJumps(proto: Proto)
 	local code = proto.code
 	local isTarget: { [Insn]: boolean } = {}
 	for _, insn in code do
-		local target = (insn :: any)._tref
+		local target = insn._tref
 		if target ~= nil then
 			isTarget[target] = true
 		end
 	end
 
-	local out: { Insn } = table.create(#code)
+	local out: { Insn } = {}
 	local index = 1
 	while index <= #code do
 		local comparison = code[index]
@@ -1199,18 +1211,18 @@ local function passComparisonJumps(proto: Proto)
 		if
 			COMPARISON[comparison.op]
 			and comparison.target == nil
-			and (comparison :: any)._tref == nil
+			and comparison._tref == nil
 			and branch ~= nil
 			and branch.op == "jumpifnot"
 			and branch.a == comparison.a
 			and branch.note == "discardCondition"
-			and (branch :: any)._tref ~= nil
+			and branch._tref ~= nil
 			and not isTarget[branch]
 		then
 			comparison.op = COMPARISON_BRANCH[comparison.op]
 			comparison.a = 0
 			comparison.note = nil
-			(comparison :: any)._tref = (branch :: any)._tref
+			comparison._tref = branch._tref
 			table.insert(out, comparison)
 			index += 2
 		else
@@ -1238,15 +1250,15 @@ local function passCompact(proto: Proto)
 
 	local targeted: { [Insn]: boolean } = {}
 	for _, insn in code do
-		local ref = (insn :: any)._tref
+		local ref = insn._tref
 		local dest = if ref ~= nil then redirect[ref] or ref else nil
 		if dest ~= nil then
-			(insn :: any)._tref = dest
+			insn._tref = dest
 			targeted[dest] = true
 		end
 	end
 
-	local out: { Insn } = table.create(#code)
+	local out: { Insn } = {}
 	for _, insn in code do
 		if insn.op ~= "nop" or (targeted[insn] and redirect[insn] == nil) then
 			table.insert(out, insn)
@@ -1270,12 +1282,12 @@ function Optimizer.optimize(module: Module, options: Options?): Module
 			passConstFold(module, proto, pool :: ConstantPool.Pool)
 		end
 		if opts.sccp then
-			Sccp.optimize(module, proto, pool)
+			Sccp.optimize(module, proto, pool, opts.trustTypes)
 		end
 		if opts.internalCalls then
 			passInternalCalls(proto)
 		end
-		if opts.inlining or opts.loopUnroll or opts.deadCode or opts.deadStore or opts.nativeCalls or opts.copyProp or opts.jumpThread or opts.comparisonJumps or opts.numericSpecialize or opts.fuseISA
+		if opts.inlining or opts.loopUnroll or opts.deadCode or opts.deadStore or opts.nativeCalls or opts.copyProp or opts.jumpThread or opts.comparisonJumps or opts.numericSpecialize or opts.ssaOpt or opts.fuseISA
 			or opts.globalChains or opts.peephole or opts.constFold or opts.sccp then
 			linkTargets(proto.code)
 			local expanded = false
@@ -1300,12 +1312,12 @@ function Optimizer.optimize(module: Module, options: Options?): Module
 				for _, insn in proto.code do present[insn] = true end
 				local intact = true
 				for _, insn in proto.code do
-					local ref = (insn :: any)._tref
-					if ref ~= nil and not present[ref] then intact = false break end
+					local ref = insn._tref
+					if ref ~= nil and not present[ref] then intact = false; break end
 				end
 				if intact then
 					relinkTargets(proto.code)
-					Sccp.optimize(module, proto, pool)
+					Sccp.optimize(module, proto, pool, opts.trustTypes)
 					linkTargets(proto.code)
 				end
 			end
@@ -1316,7 +1328,21 @@ function Optimizer.optimize(module: Module, options: Options?): Module
 				passComparisonJumps(proto)
 			end
 			if opts.numericSpecialize then
-				NumericSpecialize.optimize(module, proto)
+				NumericSpecialize.optimize(module, proto, opts.trustTypes)
+			end
+			if opts.ssaOpt then
+				local present: { [Insn]: boolean } = {}
+				for _, insn in proto.code do present[insn] = true end
+				local intact = true
+				for _, insn in proto.code do
+					local ref = insn._tref
+					if ref ~= nil and not present[ref] then intact = false; break end
+				end
+				if intact then
+					relinkTargets(proto.code)
+					SsaOpt.optimize(module, proto, opts.trustTypes)
+					linkTargets(proto.code)
+				end
 			end
 			if opts.copyProp then
 				passCopyProp(module, proto)

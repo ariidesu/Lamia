@@ -1,11 +1,8 @@
 --!strict
+--!native
 
-local Parser: any
-do
-	local req: any = require
-	local ok, mod = pcall(req, "@self/Parser")
-	Parser = if ok then mod else require("@parser")
-end
+local Parser = require("@self/vendor/LuauParser")
+local Syntax = require("@self/vendor/LuauParser/Syntax")
 local Constants = require("@self/Constants")
 local Buffer = require("@self/Buffer")
 local IR = require("@self/IR")
@@ -16,6 +13,10 @@ local Vm = require("@self/Vm")
 local Env = require("@self/Env")
 local Plugins = require("@self/Plugins")
 local Emit = require("@self/Emit")
+local TypeInfo = require("@self/TypeInfo")
+local Cfg = require("@self/Cfg")
+local Ssa = require("@self/Ssa")
+local SsaOpt = require("@self/SsaOpt")
 
 local Lamia = {}
 
@@ -23,6 +24,7 @@ export type Options = {
 	optimize: Optimizer.Options?,
 	chunkname: string?,
 	plugins: { Plugins.Plugin }?,
+	native: boolean?,
 }
 
 export type Plugin = Plugins.Plugin
@@ -66,7 +68,7 @@ local function effectivePlugins(options: Options?): { Plugins.Plugin }?
 	if localPlugins == nil or #localPlugins == 0 then
 		return mountedPipeline
 	end
-	local combined = table.create(#mountedPipeline + #localPlugins)
+	local combined: { Plugins.Plugin } = {}
 	for _, plugin in mountedPipeline do
 		combined[#combined + 1] = plugin
 	end
@@ -92,44 +94,41 @@ local function optimizeOptions(options: Options?): Optimizer.Options
 		copyProp = true,
 		comparisonJumps = true,
 		numericSpecialize = true,
+		ssaOpt = true,
 		peephole = true,
 		fuseISA = true,
 	}
 end
 
-local function expectTable(value: any, stage: string): any
+local function expectTable<T>(value: T, stage: string): T
 	if type(value) ~= "table" then
 		error(`Lamia plugin stage '{stage}' must produce a table, got {typeof(value)}`, 0)
 	end
 	return value
 end
 
-local function expectBuffer(value: any, stage: string): buffer
+local function expectBuffer(value: buffer, stage: string): buffer
 	if typeof(value) ~= "buffer" then
 		error(`Lamia plugin stage '{stage}' must produce a buffer, got {typeof(value)}`, 0)
 	end
 	return value
 end
 
-local function parseSource(source: string, context: Plugins.Context): any
+local function parseSource(source: string, context: Plugins.Context): (Syntax.AstStatBlock, { Syntax.HotComment }?)
 	local ok, result = Parser.parse(source, {})
-	if not ok then
-		local first = result.errors and result.errors[1]
-		local msg = first and (first.message or tostring(first)) or "syntax error"
-		local line = 0
-		if first and first.location then
-			local b = first.location.begin
-			line = (if type(b) == "table" then b.line else b.x) + 1
-		end
+	if not ok or result.root == nil then
+		local first = result.errors[1]
+		local msg = if first ~= nil then first.message else "syntax error"
+		local line = if first ~= nil then first.location.begin.x + 1 else 0
 		error(`{context.chunkname}:{line}: {msg}`, 0)
 	end
-	return result.root
+	return result.root, result.hotcomments
 end
 
-local function compileRoot(root: any, options: Options?, context: Plugins.Context): any
+local function compileRoot(root: Syntax.AstStatBlock, options: Options?, context: Plugins.Context, hotcomments: { Syntax.HotComment }?): IR.Module
 	local plugins = effectivePlugins(options)
-	root = expectTable(Plugins.forward(plugins, "transformAst", root, context), "transformAst")
-	local module = Codegen.compile(root)
+	local astRoot = expectTable(Plugins.forward(plugins, "transformAst", root, context), "transformAst")
+	local module = Codegen.compile(astRoot, hotcomments)
 	module = expectTable(Plugins.forward(plugins, "transformIR", module, context), "transformIR")
 	module = Optimizer.optimize(module, optimizeOptions(options))
 	module = expectTable(
@@ -139,7 +138,7 @@ local function compileRoot(root: any, options: Options?, context: Plugins.Contex
 	return module
 end
 
-local function assembleModule(module: any, options: Options?, context: Plugins.Context): buffer
+local function assembleModule(module: IR.Module, options: Options?, context: Plugins.Context): buffer
 	local bytecode = Assembler.assemble(module)
 	return expectBuffer(
 		Plugins.forward(effectivePlugins(options), "encodeBytecode", bytecode, context),
@@ -147,29 +146,30 @@ local function assembleModule(module: any, options: Options?, context: Plugins.C
 	)
 end
 
-function Lamia.compileAstModule(root: any, options: Options?): any
+function Lamia.compileAstModule(root: Syntax.AstStatBlock, options: Options?): IR.Module
 	local context = Plugins.context(options, nil)
-	return compileRoot(root, options, context)
+	return compileRoot(root, options, context, nil)
 end
 
-function Lamia.compileModule(source: string, options: Options?): any
+function Lamia.compileModule(source: string, options: Options?): IR.Module
 	local context = Plugins.context(options, source)
-	return compileRoot(parseSource(source, context), options, context)
+	local root, hotcomments = parseSource(source, context)
+	return compileRoot(root, options, context, hotcomments)
 end
 
-function Lamia.compileAst(root: any, options: Options?): buffer
+function Lamia.compileAst(root: Syntax.AstStatBlock, options: Options?): buffer
 	local context = Plugins.context(options, nil)
-	return assembleModule(compileRoot(root, options, context), options, context)
+	return assembleModule(compileRoot(root, options, context, nil), options, context)
 end
 
 function Lamia.compile(source: string, options: Options?): buffer
 	local context = Plugins.context(options, source)
-	local root = parseSource(source, context)
-	return assembleModule(compileRoot(root, options, context), options, context)
+	local root, hotcomments = parseSource(source, context)
+	return assembleModule(compileRoot(root, options, context, hotcomments), options, context)
 end
 
-local function defaultEnv(overrides: { [string]: any }?)
-	return Env.new(overrides, function(source: string, _chunkname: any?, env: any?)
+local function defaultEnv(overrides: { [string]: any }?): Env.EnvTable
+	return Env.new(overrides, function(source: string, _chunkname: string?, env: Env.EnvTable): Vm.ClosureFn
 		local bc = Lamia.compile(source)
 		return Vm.load(bc, env)
 	end, function()
@@ -177,11 +177,11 @@ local function defaultEnv(overrides: { [string]: any }?)
 	end, function()
 		Vm.markUserError()
 	end, {
-		getEnv = function(fn: any)
+		getEnv = function(fn: Env.GuestFn)
 			return Vm.getClosureEnv(fn)
 		end,
-		setEnv = function(fn: any, e: any)
-			return Vm.setClosureEnv(fn, e)
+		setEnv = function(fn: Env.GuestFn, e: Env.EnvTable)
+			Vm.setClosureEnv(fn, e)
 		end,
 		currentEnv = function()
 			return Vm.currentEnv()
@@ -203,7 +203,7 @@ local function defaultEnv(overrides: { [string]: any }?)
 end
 Lamia.defaultEnv = defaultEnv
 
-function Lamia.loadBytecode(bc: buffer, env: any?, options: Options?)
+function Lamia.loadBytecode(bc: buffer, env: Env.EnvTable?, options: Options?): Vm.ClosureFn
 	local context = Plugins.context(options, nil)
 	local decoded = expectBuffer(
 		Plugins.reverse(effectivePlugins(options), "decodeBytecode", bc, context),
@@ -212,22 +212,22 @@ function Lamia.loadBytecode(bc: buffer, env: any?, options: Options?)
 	return Vm.load(decoded, env or defaultEnv(), options and options.chunkname)
 end
 
-function Lamia.load(source: string, env: any?, options: Options?)
+function Lamia.load(source: string, env: Env.EnvTable?, options: Options?): Vm.ClosureFn
 	local bc = Lamia.compile(source, options)
 	return Lamia.loadBytecode(bc, env, options)
 end
 
-function Lamia.run(source: string, env: any?, options: Options?)
+function Lamia.run(source: string, env: Env.EnvTable?, options: Options?): ...any
 	local main = Lamia.load(source, env, options)
 	return main()
 end
 
-function Lamia.loadAst(root: any, env: any?, options: Options?)
+function Lamia.loadAst(root: Syntax.AstStatBlock, env: Env.EnvTable?, options: Options?): Vm.ClosureFn
 	local bc = Lamia.compileAst(root, options)
 	return Lamia.loadBytecode(bc, env, options)
 end
 
-function Lamia.runAst(root: any, env: any?, options: Options?)
+function Lamia.runAst(root: Syntax.AstStatBlock, env: Env.EnvTable?, options: Options?): ...any
 	local main = Lamia.loadAst(root, env, options)
 	return main()
 end
@@ -242,16 +242,21 @@ Lamia.Assembler = Assembler
 Lamia.Optimizer = Optimizer
 Lamia.Plugins = Plugins
 Lamia.Emit = Emit
+Lamia.TypeInfo = TypeInfo
+Lamia.Cfg = Cfg
+Lamia.Ssa = Ssa
+Lamia.SsaOpt = SsaOpt
 
 function Lamia.unmount(target: any): boolean
 	if target == nil then
 		return false
 	end
+	local lamiaTable = Lamia :: any
 	for i = #mountedEntries, 1, -1 do
 		local entry = mountedEntries[i]
 		if entry.name == target or entry.source == target or entry.handle == target or entry.pipeline == target then
 			for _, key in entry.attachedKeys do
-				(Lamia :: any)[key] = nil
+				lamiaTable[key] = nil
 			end
 			if entry.name ~= nil and mountedByName[entry.name] == entry.handle then
 				mountedByName[entry.name] = nil
@@ -296,7 +301,8 @@ function Lamia.mount(plugin: any, options: MountOptions?): any
 	if pluginType == "function" then
 		handle = plugin(host, options)
 	elseif type(plugin.mount) == "function" then
-		handle = plugin.mount(host, options)
+		local mountFn: (any, MountOptions?) -> any = plugin.mount
+		handle = mountFn(host, options)
 	else
 		handle = plugin
 	end
@@ -311,16 +317,17 @@ function Lamia.mount(plugin: any, options: MountOptions?): any
 		Lamia.unmount(name)
 	end
 
+	local lamiaTable = Lamia :: any
 	local attachedKeys: { string } = {}
 	if type(handle) == "table" and type(handle.attach) == "table" and (options == nil or options.attach ~= false) then
 		for key, value in handle.attach do
 			if type(key) ~= "string" then
 				error("Lamia.mount: attach keys must be strings", 0)
 			end
-			if (Lamia :: any)[key] ~= nil then
+			if lamiaTable[key] ~= nil then
 				error(`Lamia.mount: cannot attach '{key}' — already exists on Lamia`, 0)
 			end
-			(Lamia :: any)[key] = value
+			lamiaTable[key] = value
 			attachedKeys[#attachedKeys + 1] = key
 		end
 	end
@@ -328,9 +335,9 @@ function Lamia.mount(plugin: any, options: MountOptions?): any
 	local pipeline: Plugins.Plugin? = nil
 	if type(handle) == "table" and (options == nil or options.register ~= false) then
 		if type(handle.plugin) == "table" and hasPipelineHooks(handle.plugin) then
-			pipeline = handle.plugin
+			pipeline = handle.plugin :: Plugins.Plugin
 		elseif hasPipelineHooks(handle) then
-			pipeline = handle
+			pipeline = handle :: Plugins.Plugin
 		end
 	end
 	if pipeline ~= nil then
@@ -353,18 +360,50 @@ end
 Lamia.mountPlugin = Lamia.mount
 Lamia.unmountPlugin = Lamia.unmount
 
--- Default fuseISA off so Emit's expression, record, and callee folding sees base opcodes.
+-- Default fuseISA and loopUnroll off for Emit so output stays compact and idiomatic.
 function Lamia.emit(source: string, options: Options?): string
-	local opt: Optimizer.Options = {}
-	for k, v in optimizeOptions(options) do
-		(opt :: any)[k] = v
-	end
+	local opt: Optimizer.Options = table.clone(optimizeOptions(options))
 	if not (options and options.optimize and options.optimize.fuseISA ~= nil) then
 		opt.fuseISA = false
 	end
+	if not (options and options.optimize and options.optimize.loopUnroll ~= nil) then
+		opt.loopUnroll = false
+	end
 	local emitOpts: Options = if options then table.clone(options) else {}
 	emitOpts.optimize = opt
-	return Emit.bytecode(Lamia.compile(source, emitOpts))
+	local context = Plugins.context(emitOpts, source)
+	local root, hotcomments = parseSource(source, context)
+	local irModule = compileRoot(root, emitOpts, context, hotcomments)
+	local bc = assembleModule(irModule, emitOpts, context)
+	local protoMeta: { [number]: Emit.ProtoMeta } = {}
+	local hasMeta = irModule.nativeModule == true or (options ~= nil and options.native == true)
+	for _, proto in irModule.protos do
+		local pstrs = proto.paramTypeStrs
+		local rstr = proto.returnTypeStr
+		local lstrs: { [number]: string }? = nil
+		if proto.localTypeStrs ~= nil then
+			for slot, s in proto.localTypeStrs do
+				if s ~= "" then
+					if lstrs == nil then lstrs = {} end
+					;(lstrs :: { [number]: string })[slot] = s
+				end
+			end
+		end
+		if proto.isNative or pstrs ~= nil or rstr ~= nil or lstrs ~= nil then
+			protoMeta[proto.id] = {
+				isNative = proto.isNative,
+				paramTypeStrs = pstrs,
+				returnTypeStr = rstr,
+				localTypeStrs = lstrs,
+			}
+			hasMeta = true
+		end
+	end
+	local emitMeta: Emit.EmitMeta? = if hasMeta then {
+		nativeModule = if options ~= nil and options.native ~= nil then options.native else irModule.nativeModule,
+		protos = protoMeta,
+	} else nil
+	return Emit.bytecode(bc, emitMeta)
 end
 
 return Lamia

@@ -1,18 +1,26 @@
 --!strict
+--!native
 
 local IR = require("./IR")
 local ConstantPool = require("./ConstantPool")
+local TypeInfo = require("./TypeInfo")
 
 type Module = IR.Module
 type Proto = IR.Proto
 type Insn = IR.Insn
-type State = { any }
+type Constant = IR.Constant
 
 local Sccp = {}
 
--- Lattice sentinels: nil = unvisited/bottom, NIL = known nil, VARYING = top.
+-- Lattice sentinels: nil = unvisited/bottom, NIL = known nil, TRUTHY = known non-nil & non-false, NONNIL = known non-nil, VARYING = top.
 local NIL = newproxy(false)
+local TRUTHY = newproxy(false)
+local NONNIL = newproxy(false)
 local VARYING = newproxy(false)
+
+type Sentinel = typeof(NIL)
+type LatticeValue = Constant | Sentinel
+type State = { LatticeValue }
 
 local ARITH: { [string]: (number, number) -> number } = {
 	add = function(a, b) return a + b end,
@@ -38,19 +46,23 @@ local ARITH_K: { [string]: string } = {
 	divnumk = "divnum", idivnumk = "idivnum", modnumk = "modnum", pownumk = "pownum",
 }
 
-local COMPARE: { [string]: (any, any) -> boolean } = {
-	eq = function(a, b) return a == b end,
-	ne = function(a, b) return a ~= b end,
-	lt = function(a, b) return a < b end,
-	le = function(a, b) return a <= b end,
-	gt = function(a, b) return a > b end,
-	ge = function(a, b) return a >= b end,
-	eqnum = function(a, b) return a == b end,
-	nenum = function(a, b) return a ~= b end,
-	ltnum = function(a, b) return a < b end,
-	lenum = function(a, b) return a <= b end,
-	gtnum = function(a, b) return a > b end,
-	genum = function(a, b) return a >= b end,
+local function compareOrdered(op: string, a: number | string, b: number | string): boolean
+	if type(a) == "number" and type(b) == "number" then
+		if op == "lt" or op == "ltnum" then return a < b end
+		if op == "le" or op == "lenum" then return a <= b end
+		if op == "gt" or op == "gtnum" then return a > b end
+		return a >= b
+	end
+	local sa, sb = a :: string, b :: string
+	if op == "lt" or op == "ltnum" then return sa < sb end
+	if op == "le" or op == "lenum" then return sa <= sb end
+	if op == "gt" or op == "gtnum" then return sa > sb end
+	return sa >= sb
+end
+
+local COMPARE: { [string]: boolean } = {
+	eq = true, ne = true, lt = true, le = true, gt = true, ge = true,
+	eqnum = true, nenum = true, ltnum = true, lenum = true, gtnum = true, genum = true,
 }
 
 local BRANCH_COMPARE: { [string]: string } = {
@@ -147,19 +159,35 @@ local MAY_CALL: { [string]: boolean } = {
 	forgprep = true, forgloop = true, forgloop1 = true, forgloop2 = true,
 }
 
-local function encode(value: any): any
+local function encode(value: Constant): LatticeValue
 	return if value == nil then NIL else value
 end
 
-local function decode(value: any): any
-	return if value == NIL then nil else value
+local function decode(value: LatticeValue): Constant
+	return if value == NIL then nil else value :: Constant
 end
 
-local function known(value: any): boolean
-	return value ~= VARYING
+local function known(value: LatticeValue): boolean
+	return value ~= VARYING and value ~= TRUTHY and value ~= NONNIL
 end
 
-local function truthy(value: any): boolean
+local function isNonNilVal(value: LatticeValue): boolean
+	return value ~= VARYING and value ~= NIL
+end
+
+local function isTruthyVal(value: LatticeValue): boolean
+	return value ~= VARYING and value ~= NONNIL and value ~= NIL and value ~= false
+end
+
+local function typeToLattice(t: TypeInfo.Type?): LatticeValue
+	if t == nil then return VARYING end
+	if t.kind == "singleton" then return encode(t.value) end
+	if TypeInfo.isAlwaysTruthy(t) then return TRUTHY end
+	if TypeInfo.isNonNil(t) then return NONNIL end
+	return VARYING
+end
+
+local function truthy(value: LatticeValue): boolean
 	return value ~= NIL and value ~= false
 end
 
@@ -177,16 +205,24 @@ local function mergeState(current: State?, incoming: State, maxstack: number, ad
 		if old ~= VARYING then
 			local new = incoming[register]
 			-- Treat -0.0 and 0.0 as distinct lattice values.
-			if old ~= new or (old == 0 and 1 / old ~= 1 / new) then
-				current[register] = VARYING
-				changed = true
+			if old ~= new or (type(old) == "number" and old == 0 and 1 / old ~= 1 / (new :: number)) then
+				local merged: LatticeValue = VARYING
+				if isTruthyVal(old) and isTruthyVal(new) then
+					merged = TRUTHY
+				elseif isNonNilVal(old) and isNonNilVal(new) then
+					merged = NONNIL
+				end
+				if merged ~= old then
+					current[register] = merged
+					changed = true
+				end
 			end
 		end
 	end
 	return current, changed
 end
 
-local function get(state: State, register: number?): any
+local function get(state: State, register: number?): LatticeValue
 	if register == nil then
 		return VARYING
 	end
@@ -194,28 +230,43 @@ local function get(state: State, register: number?): any
 	return if value == nil then NIL else value
 end
 
-local function set(state: State, register: number, value: any)
+local function set(state: State, register: number, value: LatticeValue)
 	state[register + 1] = value
 end
 
-local function orderedPair(a: any, b: any): boolean
+local function orderedPair(a: Constant, b: Constant): boolean
 	local ta = type(a)
 	return (ta == "number" and type(b) == "number") or (ta == "string" and type(b) == "string")
 end
 
-local function evaluateComparison(op: string, left: any, right: any): (boolean, boolean?)
+local function evaluateComparison(op: string, left: LatticeValue, right: LatticeValue): (boolean, boolean?)
+	if (op == "eq" or op == "ne") and ((left == NIL and isNonNilVal(right)) or (right == NIL and isNonNilVal(left))) then
+		return true, op == "ne"
+	end
 	if not known(left) or not known(right) then
 		return false, nil
 	end
 	local a = decode(left)
 	local b = decode(right)
-	if op ~= "eq" and op ~= "ne" and not orderedPair(a, b) then
+	if op == "eq" or op == "eqnum" then
+		return true, a == b
+	elseif op == "ne" or op == "nenum" then
+		return true, a ~= b
+	end
+	if not orderedPair(a, b) then
 		return false, nil
 	end
-	return true, (COMPARE[op])(a, b)
+	return true, compareOrdered(op, a :: number | string, b :: number | string)
 end
 
-local function evaluate(module: Module, insn: Insn, state: State): (boolean, any)
+local ALWAYS_TRUTHY_OPS: { [string]: boolean } = {
+	newtable = true, duptable = true, closure = true,
+	addnum = true, subnum = true, mulnum = true, divnum = true, idivnum = true, modnum = true, pownum = true,
+	addnumk = true, subnumk = true, mulnumk = true, divnumk = true, idivnumk = true, modnumk = true, pownumk = true,
+	muladdnumk = true,
+}
+
+local function evaluate(module: Module, insn: Insn, state: State): (boolean, LatticeValue)
 	local op = insn.op
 	if op == "loadnil" then
 		return true, NIL
@@ -270,6 +321,7 @@ local function evaluate(module: Module, insn: Insn, state: State): (boolean, any
 	if op == "not" then
 		local value = get(state, insn.b)
 		if known(value) then return true, not truthy(value) end
+		if value == TRUTHY then return true, false end
 		return false, nil
 	elseif op == "neg" then
 		local value = get(state, insn.b)
@@ -289,13 +341,13 @@ local function evaluate(module: Module, insn: Insn, state: State): (boolean, any
 		if not known(value) or (type(value) ~= "string" and type(value) ~= "number") then
 			return false, nil
 		end
-		local result: any = decode(value)
+		local result = tostring(decode(value))
 		for register = first + 1, last do
 			value = get(state, register)
 			if not known(value) or (type(value) ~= "string" and type(value) ~= "number") then
 				return false, nil
 			end
-			result ..= decode(value)
+			result ..= tostring(decode(value))
 		end
 		return true, result
 	end
@@ -308,7 +360,7 @@ local function setVaryingRange(state: State, first: number, last: number)
 	end
 end
 
-local function transfer(module: Module, proto: Proto, insn: Insn, state: State, captured: { [number]: boolean }, hasCaptured: boolean): (boolean, any)
+local function transfer(module: Module, proto: Proto, insn: Insn, state: State, captured: { [number]: boolean }, hasCaptured: boolean, trustTypes: boolean): (boolean, LatticeValue)
 	local op = insn.op
 	if op == "move" then
 		local value = state[(insn.b :: number) + 1]
@@ -335,30 +387,56 @@ local function transfer(module: Module, proto: Proto, insn: Insn, state: State, 
 		elseif c > 1 then
 			setVaryingRange(state, a, a + c - 2)
 		end
+		if trustTypes and c == 2 and insn.typeHint ~= nil then
+			set(state, a, typeToLattice(insn.typeHint))
+		end
 	elseif op == "newvararg" then
 		local a = insn.a :: number
 		local b = insn.b :: number
 		setVaryingRange(state, a, if b == 0 then proto.maxstack - 1 else a + b - 2)
 	elseif op == "forprep" then
-		setVaryingRange(state, insn.a :: number, (insn.a :: number) + 2)
+		local a = insn.a :: number
+		set(state, a, TRUTHY)
+		set(state, a + 1, TRUTHY)
+		set(state, a + 2, TRUTHY)
 	elseif op == "forloop" then
-		set(state, insn.a :: number, VARYING)
-		set(state, (insn.a :: number) + 3, VARYING)
+		set(state, insn.a :: number, TRUTHY)
+		set(state, (insn.a :: number) + 3, TRUTHY)
 	elseif op == "forprep1" then
-		setVaryingRange(state, insn.a :: number, (insn.a :: number) + 1)
+		local a = insn.a :: number
+		set(state, a, TRUTHY)
+		set(state, a + 1, TRUTHY)
 	elseif op == "forloop1" then
-		set(state, insn.a :: number, VARYING)
-		set(state, (insn.a :: number) + 2, VARYING)
+		set(state, insn.a :: number, TRUTHY)
+		set(state, (insn.a :: number) + 2, TRUTHY)
 	elseif op == "forgprep" then
 		setVaryingRange(state, insn.a :: number, (insn.a :: number) + 2)
 	elseif op == "forgloop1" then
-		setVaryingRange(state, (insn.a :: number) + 2, (insn.a :: number) + 3)
+		local a = insn.a :: number
+		set(state, a + 2, VARYING)
+		local hints = insn.loopTypeHints
+		set(state, a + 3, if trustTypes and hints ~= nil then typeToLattice(hints[1]) else VARYING)
 	elseif op == "forgloop2" then
-		setVaryingRange(state, (insn.a :: number) + 2, (insn.a :: number) + 4)
+		local a = insn.a :: number
+		set(state, a + 2, VARYING)
+		local hints = insn.loopTypeHints
+		set(state, a + 3, if trustTypes and hints ~= nil then typeToLattice(hints[1]) else VARYING)
+		set(state, a + 4, if trustTypes and hints ~= nil then typeToLattice(hints[2]) else VARYING)
 	elseif op == "forgloop" then
-		setVaryingRange(state, (insn.a :: number) + 2, (insn.a :: number) + 2 + (insn.aux :: number))
+		local a = insn.a :: number
+		local n = insn.aux :: number
+		set(state, a + 2, VARYING)
+		local hints = insn.loopTypeHints
+		for i = 1, n do
+			set(state, a + 2 + i, if trustTypes and hints ~= nil then typeToLattice(hints[i]) else VARYING)
+		end
 	elseif DEFINES_A[op] then
-		set(state, insn.a :: number, VARYING)
+		local v: LatticeValue = if ALWAYS_TRUTHY_OPS[op] then TRUTHY else VARYING
+		if trustTypes and insn.typeHint ~= nil then
+			local tv = typeToLattice(insn.typeHint)
+			if tv ~= VARYING then v = tv end
+		end
+		set(state, insn.a :: number, v)
 	end
 
 	if hasCaptured and MAY_CALL[op] then
@@ -376,6 +454,8 @@ local function branchDecision(module: Module, insn: Insn, state: State): boolean
 		if known(value) then
 			local take = truthy(value)
 			return if op == "jumpif" then take else not take
+		elseif value == TRUTHY then
+			return op == "jumpif"
 		end
 	else
 		local comparison = BRANCH_COMPARE[op]
@@ -427,7 +507,7 @@ local function successors(insn: Insn, pc: number, count: number, decision: boole
 	end
 end
 
-local function rewriteLoad(pool: ConstantPool.Pool, insn: Insn, encoded: any)
+local function rewriteLoad(pool: ConstantPool.Pool, insn: Insn, encoded: LatticeValue)
 	local value = decode(encoded)
 	insn.b = nil
 	insn.c = nil
@@ -458,17 +538,18 @@ local function rewriteNop(insn: Insn)
 end
 
 local NEEDS_ANALYSIS: { [string]: number } = { jumpif = 1, jumpifnot = 1 }
-for _, set in { FOLDABLE, ALWAYS_JUMP, LOOP_BRANCH, BRANCH_COMPARE, BRANCH_COMPARE_K } do
-	for op in set do NEEDS_ANALYSIS[op] = 1 end
+for _, opset in { FOLDABLE, ALWAYS_JUMP, LOOP_BRANCH, BRANCH_COMPARE, BRANCH_COMPARE_K } do
+	for op in opset do NEEDS_ANALYSIS[op] = 1 end
 end
 for op in TERMINATOR do NEEDS_ANALYSIS[op] = 2 end
 
-function Sccp.optimize(module: Module, proto: Proto, sharedPool: ConstantPool.Pool?)
+function Sccp.optimize(module: Module, proto: Proto, sharedPool: ConstantPool.Pool?, trustTypesOpt: boolean?)
 	local code = proto.code
 	local count = #code
 	if count == 0 then
 		return
 	end
+	local trustTypes = trustTypesOpt == true or proto.isChecked == true
 	local needed = false
 	local terminal: number? = nil
 	for pc, insn in code do
@@ -484,14 +565,18 @@ function Sccp.optimize(module: Module, proto: Proto, sharedPool: ConstantPool.Po
 	end
 	local pool = sharedPool or ConstantPool.new(module.constants)
 	local maxstack = proto.maxstack
-	local entry = table.create(maxstack)
+	local entry: State = table.create(maxstack, NIL :: LatticeValue)
 	for register = 1, maxstack do
-		entry[register] = if register <= proto.numparams then VARYING else NIL
+		if register <= proto.numparams then
+			entry[register] = if trustTypes and proto.paramTypes ~= nil then typeToLattice(proto.paramTypes[register]) else VARYING
+		else
+			entry[register] = NIL
+		end
 	end
 
 	local leaders: { [number]: boolean } = { [1] = true }
-	local candidates = table.create(count, false)
-	local rewrites: { any } = table.create(count)
+	local candidates: { boolean } = table.create(count, false :: boolean)
+	local rewrites: { LatticeValue } = {}
 	for pc, insn in code do
 		candidates[pc] = FOLDABLE[insn.op] == true and insn.target == nil
 		if insn.target ~= nil then leaders[insn.target] = true end
@@ -501,8 +586,8 @@ function Sccp.optimize(module: Module, proto: Proto, sharedPool: ConstantPool.Po
 			if pc < count then leaders[pc + 1] = true end
 		end
 	end
-	local starts, finishes = {}, {}
-	local blockOf = table.create(count)
+	local starts: { number }, finishes: { number } = {}, {}
+	local blockOf: { number } = table.create(count, 0)
 	local blockCount = 0
 	for pc = 1, count do
 		if leaders[pc] then
@@ -513,7 +598,7 @@ function Sccp.optimize(module: Module, proto: Proto, sharedPool: ConstantPool.Po
 		blockOf[pc] = blockCount
 	end
 	finishes[blockCount] = count
-	local incoming: { State? } = table.create(blockCount)
+	local incoming: { State? } = {}
 	local captured: { [number]: boolean } = {}
 	local hasCaptured = false
 	for _, insn in code do
@@ -530,7 +615,7 @@ function Sccp.optimize(module: Module, proto: Proto, sharedPool: ConstantPool.Po
 		end
 	end
 	incoming[1] = entry
-	local queued: { [number]: boolean } = table.create(blockCount, false)
+	local queued: { boolean } = table.create(blockCount, false :: boolean)
 	queued[1] = true
 	local pending = 1
 	local lowest = 1
@@ -544,12 +629,12 @@ function Sccp.optimize(module: Module, proto: Proto, sharedPool: ConstantPool.Po
 				local output = copyState(incoming[block] :: State, maxstack)
 				local last = finishes[block]
 				for pc = starts[block], last - 1 do
-					local ok, value = transfer(module, proto, code[pc], output, captured, hasCaptured)
+					local ok, value = transfer(module, proto, code[pc], output, captured, hasCaptured, trustTypes)
 					if candidates[pc] then rewrites[pc] = if ok then value else nil end
 				end
 				local decision = branchDecision(module, code[last], output)
 				local targets = successors(code[last], last, count, decision)
-				local ok, value = transfer(module, proto, code[last], output, captured, hasCaptured)
+				local ok, value = transfer(module, proto, code[last], output, captured, hasCaptured, trustTypes)
 				rewrites[last] = if candidates[last] then (if ok then value else nil) else decision
 				for edge, target in targets do
 					local destination = blockOf[target]

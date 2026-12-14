@@ -1,31 +1,45 @@
 --!strict
+--!native
 
 local Vm = require("./Vm")
 local Constants = require("./Constants")
 
 local OP_NAME = Constants.OP_NAME
 
+export type ProtoMeta = {
+	isNative: boolean?,
+	paramTypeStrs: { string? }?,
+	returnTypeStr: string?,
+	localTypeStrs: { [number]: string }?,
+}
+
+export type EmitMeta = {
+	nativeModule: boolean?,
+	protos: { [number]: ProtoMeta }?,
+}
+
 local Emit = {}
 
 local MAX_LOCAL_REGISTERS = 180
 
-local function literal(value: any): string
+local function literal(value: Vm.Constant): string
 	local kind = type(value)
 	if value == nil then
 		return "nil"
 	elseif kind == "boolean" then
 		return if value then "true" else "false"
 	elseif kind == "number" then
-		if value ~= value then return "(0/0)" end
-		if value == math.huge then return "(1/0)" end
-		if value == -math.huge then return "(-1/0)" end
-		if value == 0 and 1 / value < 0 then return "(-0)" end
-		local text = if value % 1 == 0 and math.abs(value) < 2 ^ 53
-			then string.format("%d", value)
-			else string.format("%.17g", value)
-		return if value < 0 then `({text})` else text
+		local num = value :: number
+		if num ~= num then return "(0/0)" end
+		if num == math.huge then return "(1/0)" end
+		if num == -math.huge then return "(-1/0)" end
+		if num == 0 and 1 / num < 0 then return "(-0)" end
+		local text = if num % 1 == 0 and math.abs(num) < 2 ^ 53
+			then string.format("%d", num)
+			else string.format("%.17g", num)
+		return if num < 0 then `({text})` else text
 	elseif kind == "string" then
-		local quoted = string.gsub(string.format("%q", value), "\\\n", "\\n")
+		local quoted = string.gsub(string.format("%q", value :: string), "\\\n", "\\n")
 		return (string.gsub(quoted, "\1", "\\001"))
 	end
 	error(`Lamia emit: unsupported constant of type {kind}`)
@@ -68,7 +82,7 @@ for _, word in {
 } do KEYWORDS[word] = true end
 local INTERNAL_NAMES: { [string]: boolean } = { MT = true, S = true, O = true, T = true, I = true, L = true }
 
-local function isIdentifier(name: any): boolean
+local function isIdentifier(name: Vm.Constant): boolean
 	return type(name) == "string" and string.match(name, "^[%a_][%w_]*$") ~= nil and not KEYWORDS[name]
 end
 local function isInternal(name: string): boolean
@@ -79,16 +93,17 @@ end
 local GLOBAL_MARK = "\1"
 local globalNames: { [string]: boolean } = {}
 local collided = false
-local function globalExpr(name: any): string
+local function globalExpr(name: Vm.Constant): string
 	if not isIdentifier(name) then
 		error(`Lamia emit: global name {literal(name)} is not an identifier`)
 	end
-	globalNames[name] = true
-	if isInternal(name) then
+	local ident = name :: string
+	globalNames[ident] = true
+	if isInternal(ident) then
 		collided = true
-		return GLOBAL_MARK .. name
+		return GLOBAL_MARK .. ident
 	end
-	return name
+	return ident
 end
 
 local function renameInternals(code: string): string
@@ -129,16 +144,16 @@ local function renameInternals(code: string): string
 	end
 	return table.concat(out)
 end
-local function tableLiteral(value: { [any]: any }): string
-	local fields = {}
+local function tableLiteral(value: { [string]: Vm.ScalarConstant }): string
+	local fields: { string } = {}
 	for key, field in value do
 		fields[#fields + 1] = if isIdentifier(key) then `{key} = {literal(field)}` else `[{literal(key)}] = {literal(field)}`
 	end
 	table.sort(fields)
 	return if #fields == 0 then "{}" else `\{ {table.concat(fields, ", ")} \}`
 end
-local function fieldExpr(object: string, key: any): string
-	return if isIdentifier(key) then `{object}.{key}` else `{object}[{literal(key)}]`
+local function fieldExpr(object: string, key: Vm.Constant): string
+	return if isIdentifier(key) then `{object}.{key :: string}` else `{object}[{literal(key)}]`
 end
 
 local PURE_READS: { [string]: string } = {
@@ -178,7 +193,7 @@ local INLINE_USE_OPS: { [string]: boolean } = {
 	eqnum = true, nenum = true, ltnum = true, lenum = true, gtnum = true, genum = true,
 	jumpif = true, jumpifnot = true,
 	call = true, callinternal = true, callself = true, callnative0 = true, callnative1 = true, callnative2 = true, callnative3 = true,
-	tailcall = true, tailself = true, ["return"] = true,
+	tailcall = true, tailself = true, ["return"] = true, setlist = true, forprep1 = true, forprep = true,
 }
 for name in BRANCH_OPS do INLINE_USE_OPS[name] = true end
 for name in BRANCH_K_OPS do INLINE_USE_OPS[name] = true end
@@ -286,8 +301,109 @@ local function fresh(prefix: string): string
 	return prefix .. nameCounter
 end
 
-local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { string }, selfName: string, out: { string })
-	local proto = (module.protos :: any)[protoIndex]
+local function computeMutatedUpvals(module: Vm.Module): { [number]: { [number]: boolean } }
+	local mut: { [number]: { [number]: boolean } } = {}
+	for p, proto in module.protos do
+		local m: { [number]: boolean } = {}
+		local ops, insB = proto.ops, proto.insB
+		for pc = 1, proto.count do
+			if OP_NAME[ops[pc]] == "setupval" then
+				m[insB[pc]] = true
+			end
+		end
+		mut[p] = m
+	end
+	local changed = true
+	while changed do
+		changed = false
+		for p, proto in module.protos do
+			local m = mut[p]
+			local ops, insC = proto.ops, proto.insC
+			for pc = 1, proto.count do
+				if OP_NAME[ops[pc]] == "closure" then
+					local cm = mut[insC[pc]]
+					local child = module.protos[insC[pc]]
+					for i, desc in child.upvals do
+						if desc.kind ~= 0 and cm[i] and not m[desc.index + 1] then
+							m[desc.index + 1] = true
+							changed = true
+						end
+					end
+				end
+			end
+		end
+	end
+	return mut
+end
+
+local BUILTIN_RET: { [string]: { [string]: string } } = {
+	math = {
+		abs = "number", acos = "number", asin = "number", atan = "number", atan2 = "number",
+		ceil = "number", clamp = "number", cos = "number", cosh = "number", deg = "number",
+		exp = "number", floor = "number", fmod = "number", frexp = "number", ldexp = "number",
+		lerp = "number", log = "number", log10 = "number", max = "number", min = "number",
+		modf = "number", noise = "number", pow = "number", rad = "number", random = "number",
+		round = "number", sign = "number", sin = "number", sinh = "number", sqrt = "number",
+		tan = "number", tanh = "number", isnan = "boolean", isinf = "boolean", isfinite = "boolean",
+	},
+	bit32 = {
+		arshift = "number", band = "number", bnot = "number", bor = "number", bxor = "number",
+		byteswap = "number", countlz = "number", countrz = "number", extract = "number",
+		lrotate = "number", lshift = "number", replace = "number", rrotate = "number", rshift = "number",
+		btest = "boolean",
+	},
+	buffer = {
+		readi8 = "number", readu8 = "number", readi16 = "number", readu16 = "number",
+		readi32 = "number", readu32 = "number", readf32 = "number", readf64 = "number", len = "number",
+		create = "buffer", fromstring = "buffer", tostring = "string", readstring = "string",
+	},
+	vector = {
+		magnitude = "number", dot = "number", angle = "number",
+		create = "vector", normalize = "vector", cross = "vector", floor = "vector", ceil = "vector",
+		abs = "vector", sign = "vector", clamp = "vector", min = "vector", max = "vector", lerp = "vector",
+	},
+	string = {
+		byte = "number", len = "number",
+		char = "string", sub = "string", lower = "string", upper = "string", rep = "string", reverse = "string", format = "string",
+	},
+}
+local EMITTABLE_PRIM: { [string]: boolean } = {
+	number = true, string = true, boolean = true, vector = true, buffer = true,
+}
+local NUM_ONLY_OPS: { [string]: boolean } = {
+	addnum = true, subnum = true, mulnum = true, divnum = true, idivnum = true, modnum = true, pownum = true,
+	addnumk = true, subnumk = true, mulnumk = true, divnumk = true, idivnumk = true, modnumk = true, pownumk = true,
+	muladdnumk = true,
+}
+local BOOL_ONLY_OPS: { [string]: boolean } = {
+	eq = true, ne = true, lt = true, le = true, gt = true, ge = true,
+	eqnum = true, nenum = true, ltnum = true, lenum = true, gtnum = true, genum = true,
+	["not"] = true,
+}
+local ARITH_NUM_IF_NUM: { [string]: boolean } = {
+	add = true, sub = true, mul = true, div = true, idiv = true, mod = true, pow = true,
+	addk = true, subk = true, mulk = true, divk = true, idivk = true, modk = true, powk = true,
+	subrk = true, divrk = true, neg = true, muladd = true, mulsub = true, muladdk = true,
+	mulk_addk = true, add3 = true, mul3 = true, addk_jump = true,
+}
+
+local function lookupBuiltinRet(lib: Vm.Constant, member: Vm.Constant): string?
+	if type(lib) ~= "string" or type(member) ~= "string" then return nil end
+	local t = BUILTIN_RET[lib]
+	return if t ~= nil then t[member] else nil
+end
+
+local function typeCompatible(declared: string, kind: string): boolean
+	if declared == kind then return true end
+	if string.sub(declared, 1, 1) == "{" then return kind == "table" end
+	if string.sub(declared, -1) == "?" then
+		return kind == "nil" or typeCompatible(string.sub(declared, 1, -2), kind)
+	end
+	return false
+end
+
+local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { string }, upvalImm: { boolean }, upvalType: { string? }, upvalRet: { string? }, mutatedUpvals: { [number]: { [number]: boolean } }, selfName: string, out: { string }, emitMeta: EmitMeta?)
+	local proto = module.protos[protoIndex]
 	local constants = module.constants
 	local ops, insA, insB, insC, insAux, insJump =
 		proto.ops, proto.insA, proto.insB, proto.insC, proto.insAux, proto.insJump
@@ -297,28 +413,109 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 
 	local captured: { [number]: boolean } = {}
 	local capturedList: { number } = {}
+	local firstCapturePc: { [number]: number } = {}
+	local upvalMutated: { [number]: boolean } = {}
 	for pc = 1, count do
 		if OP_NAME[ops[pc]] == "closure" then
-			local child = (module.protos :: any)[insC[pc]]
-			for _, desc in child.upvals do
-				if desc.kind == 0 and not captured[desc.index] then
-					captured[desc.index] = true
-					table.insert(capturedList, desc.index)
+			local c = insC[pc]
+			local child = module.protos[c]
+			local cm = mutatedUpvals[c]
+			for i, desc in child.upvals do
+				if desc.kind == 0 then
+					if not captured[desc.index] then
+						captured[desc.index] = true
+						firstCapturePc[desc.index] = pc
+						table.insert(capturedList, desc.index)
+					end
+					if cm[i] then
+						upvalMutated[desc.index] = true
+					end
 				end
 			end
 		end
 	end
 	table.sort(capturedList)
-	local lowestClose = math.huge
+	-- Box a captured register only if a write to it is reachable after a closeupvals at or below it.
+	local closePcs: { number } = {}
 	for pc = 1, count do
-		if OP_NAME[ops[pc]] == "closeupvals" then lowestClose = math.min(lowestClose, insA[pc]) end
+		if OP_NAME[ops[pc]] == "closeupvals" then closePcs[#closePcs + 1] = pc end
 	end
 	local boxed: { [number]: boolean } = {}
 	local boxedList: { number } = {}
-	for _, i in capturedList do
-		if i >= lowestClose then
-			boxed[i] = true
-			boxedList[#boxedList + 1] = i
+	if #capturedList > 0 and #closePcs > 0 then
+		local function writesRegAt(pc: number, r: number): boolean
+			local name = OP_NAME[ops[pc]]
+			if NON_WRITING[name] then return false end
+			local a = insA[pc]
+			if r == a then return true end
+			if (name == "call" or name == "callinternal" or name == "callself"
+				or name == "callnative0" or name == "callnative1" or name == "callnative2" or name == "callnative3") then
+				local c = insC[pc]
+				if c == 0 then return r >= a elseif c > 1 then return r >= a and r <= a + c - 2 end
+			elseif name == "newvararg" then
+				local b = insB[pc]
+				if b == 0 then return r >= a elseif b > 1 then return r >= a and r <= a + b - 2 end
+			elseif name == "self" then
+				return r == a or r == a + 1
+			elseif name == "forprep" or name == "forloop" then
+				return r >= a and r <= a + 3
+			elseif name == "forprep1" or name == "forloop1" then
+				return r >= a and r <= a + 2
+			elseif name == "forgprep" or name == "forgloop1" then
+				return r >= a and r <= a + 3
+			elseif name == "forgloop2" then
+				return r >= a and r <= a + 4
+			elseif name == "forgloop" then
+				return r >= a and r <= a + 2 + insAux[pc]
+			elseif name == "move2" or name == "getupval_move" or name == "loadv2" then
+				return r == insC[pc]
+			elseif name == "move3" or name == "getupval_move2" or name == "getupval_move_load"
+				or name == "subk_move" or name == "gettablek_pair" or name == "subk_callself1" then
+				return r == a + 1 or (name ~= "subk_callself1" and r == a + 2)
+			end
+			return false
+		end
+		local minCloseFor: { [number]: number } = {}
+		local queue: { number } = {}
+		local qHead = 1
+		for _, cpc in closePcs do
+			local lvl = insA[cpc]
+			local nxt = cpc + 1
+			if nxt <= count and (minCloseFor[nxt] == nil or lvl < minCloseFor[nxt]) then
+				minCloseFor[nxt] = lvl
+				queue[#queue + 1] = nxt
+			end
+		end
+		while qHead <= #queue do
+			local pc = queue[qHead]
+			qHead += 1
+			local lvl = minCloseFor[pc]
+			local name = OP_NAME[ops[pc]]
+			if not TERMINATORS[name] then
+				if JUMPS[name] then
+					local dst = pc + insJump[pc] + 1
+					if dst >= 1 and dst <= count and (minCloseFor[dst] == nil or lvl < minCloseFor[dst]) then
+						minCloseFor[dst] = lvl
+						queue[#queue + 1] = dst
+					end
+				end
+				if name ~= "jump" and name ~= "forprep" and name ~= "forprep1" and name ~= "forgprep" then
+					local nxt = pc + 1
+					if nxt <= count and (minCloseFor[nxt] == nil or lvl < minCloseFor[nxt]) then
+						minCloseFor[nxt] = lvl
+						queue[#queue + 1] = nxt
+					end
+				end
+			end
+		end
+		for _, i in capturedList do
+			for pc, lvl in minCloseFor do
+				if lvl <= i and writesRegAt(pc, i) then
+					boxed[i] = true
+					boxedList[#boxedList + 1] = i
+					break
+				end
+			end
 		end
 	end
 	local p = protoIndex
@@ -342,10 +539,15 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 	local function target(pc: number): number
 		return pc + insJump[pc] + 1
 	end
+	local entryLooped = false
 	for pc = 1, count do
 		local name = OP_NAME[ops[pc]]
-		if JUMPS[name] then
-			leader[target(pc)] = true
+		if name == "jump" and insJump[pc] == 0 then
+			continue
+		elseif JUMPS[name] then
+			local dst = target(pc)
+			if dst == 1 then entryLooped = true end
+			leader[dst] = true
 			leader[pc + 1] = true
 		elseif TERMINATORS[name] then
 			leader[pc + 1] = true
@@ -365,12 +567,17 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 		return if pc > count then endBlock else blockOf[pc]
 	end
 
+	local pmeta = if emitMeta ~= nil and emitMeta.protos ~= nil then emitMeta.protos[p] else nil
+	local pstrs = if pmeta ~= nil then pmeta.paramTypeStrs else nil
 	local params = {}
 	for i = 1, proto.numparams do
-		params[i] = if boxed[i] or tableMode then `A{p}_{i}` else `R{p}_{i}`
+		local pname = if boxed[i] or tableMode then `A{p}_{i}` else `R{p}_{i}`
+		local ptype = if pstrs ~= nil then pstrs[i] else nil
+		params[i] = if ptype ~= nil then `{pname}: {ptype}` else pname
 	end
 	if proto.isvararg then params[#params + 1] = "..." end
-	out[#out + 1] = `function({table.concat(params, ", ")})`
+	local retSuffix = if pmeta ~= nil and pmeta.returnTypeStr ~= nil then `: {pmeta.returnTypeStr}` else ""
+	out[#out + 1] = `function({table.concat(params, ", ")}){retSuffix}`
 	local function extraWrite1(name: string, pc: number): number?
 		if name == "move2" or name == "getupval_move" or name == "loadv2" then
 			return insC[pc]
@@ -481,7 +688,26 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 		if not NON_WRITING[name] then
 			local a = insA[pc]
 			local lastWritten = a
-			if RANGE_FROM_A[name] then lastWritten = maxstack end
+			if name == "call" or name == "callinternal" or name == "callself"
+				or name == "callnative0" or name == "callnative1" or name == "callnative2" or name == "callnative3" then
+				local c = insC[pc]
+				if c == 0 then lastWritten = maxstack elseif c == 1 then lastWritten = a - 1 else lastWritten = a + c - 2 end
+			elseif name == "newvararg" then
+				local b = insB[pc]
+				if b == 0 then lastWritten = maxstack elseif b == 1 then lastWritten = a - 1 else lastWritten = a + b - 2 end
+			elseif name == "self" or name == "selfx" then
+				lastWritten = a + 1
+			elseif name == "forprep1" or name == "forloop1" then
+				lastWritten = a + 2
+			elseif name == "forprep" or name == "forloop" or name == "forgprep" or name == "forgloop1" then
+				lastWritten = a + 3
+			elseif name == "forgloop2" then
+				lastWritten = a + 4
+			elseif name == "forgloop" then
+				lastWritten = a + 2 + insAux[pc]
+			elseif RANGE_FROM_A[name] then
+				lastWritten = maxstack
+			end
 			for r = a, lastWritten do
 				writes[r] = (writes[r] or 0) + 1
 				writer[r] = pc
@@ -500,34 +726,258 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 	end
 	local localFunction: { [number]: boolean } = {}
 	local localImport: { [number]: boolean } = {}
-	if not tableMode then
-		local entryEnd = (starts[2] or (count + 1)) - 1
+	local shadowFunction: { [number]: number } = {}
+	local shadowImport: { [number]: number } = {}
+	local shadowCount = 0
+	local entryEnd = (starts[2] or (count + 1)) - 1
+	if not tableMode and not entryLooped then
 		for r, n in writes do
 			local pc = writer[r]
-			if n == 1 and pc <= entryEnd and not boxed[r] and r > proto.numparams then
+			if pc <= entryEnd and not boxed[r] and r > proto.numparams then
 				local name = OP_NAME[ops[pc]]
 				if name == "closure" or name == "getglobal" or name == "getimport" or name == "getimport3" then
-					local clean = true
-					for before = 1, pc - 1 do
-						if touches(before, r) then clean = false break end
-					end
-					if clean then
+					if n == 1 then
+						local clean = true
+						for before = 1, pc - 1 do
+							if touches(before, r) then clean = false; break end
+						end
+						if clean then
+							if name == "closure" then
+								localFunction[r] = true
+							else
+								localImport[r] = true
+							end
+						end
+					elseif not upvalMutated[r] and (firstCapturePc[r] == nil or firstCapturePc[r] > pc) and maxstack + shadowCount < 160 then
+						shadowCount += 1
 						if name == "closure" then
-							localFunction[r] = true
+							shadowFunction[r] = pc
 						else
-							localImport[r] = true
+							shadowImport[r] = pc
 						end
 					end
 				end
 			end
 		end
 	end
+	local regType: { [number]: string } = {}
+	local regRet: { [number]: string } = {}
+	local regEmitType: { [number]: string } = {}
+	if not tableMode and count <= 4000 then
+		local concreteKinds: { [number]: { [string]: boolean } } = {}
+		local function markKind(r: number, kind: string)
+			local s = concreteKinds[r]
+			if s == nil then s = {}; concreteKinds[r] = s end
+			s[kind] = true
+		end
+		local function joinTy(r: number, ty: string): boolean
+			local prev = regType[r]
+			if prev == nil then
+				regType[r] = ty
+				return true
+			elseif prev ~= "any" and prev ~= ty then
+				regType[r] = "any"
+				return true
+			end
+			return false
+		end
+		for i = 1, proto.numparams do
+			local ps = if pstrs ~= nil then pstrs[i] else nil
+			regType[i] = if ps ~= nil and EMITTABLE_PRIM[ps] then ps else "any"
+		end
+		for r = 1, maxstack do
+			if localImport[r] or shadowImport[r] ~= nil then
+				local pc = writer[r]
+				local op = OP_NAME[ops[pc]]
+				if op == "getimport" or op == "getimportx" then
+					local rt = lookupBuiltinRet(constants[insB[pc]], constants[if op == "getimport" then insC[pc] else insAux[pc]])
+					if rt ~= nil then regRet[r] = rt end
+				end
+			end
+		end
+		local callRet: { [number]: string } = {}
+		for pc = 1, count do
+			local op = OP_NAME[ops[pc]]
+			if op == "getimport_call1" then
+				local rt = lookupBuiltinRet(constants[insB[pc]], constants[insAux[pc]])
+				if rt ~= nil then callRet[pc] = rt end
+			elseif op == "getimport_call2" then
+				local rt = lookupBuiltinRet(constants[insB[pc]], constants[insC[pc]])
+				if rt ~= nil then callRet[pc] = rt end
+			elseif op == "getimport" or op == "getimportx" then
+				local rt = lookupBuiltinRet(constants[insB[pc]], constants[if op == "getimport" then insC[pc] else insAux[pc]])
+				if rt ~= nil then
+					local a = insA[pc]
+					for later = pc + 1, count do
+						local lop = OP_NAME[ops[later]]
+						if FOLDABLE_CALL[lop] and insA[later] == a and insC[later] == 2 then
+							callRet[later] = rt
+							break
+						end
+						if touches(later, a) or JUMPS[lop] or TERMINATORS[lop] then break end
+					end
+				end
+			elseif op == "getupval" or op == "getupval_move" or op == "getupval_move2" or op == "getupval_move_load" then
+				local rt = upvalRet[insB[pc]]
+				if rt ~= nil then
+					local a = insA[pc]
+					for later = pc + 1, count do
+						local lop = OP_NAME[ops[later]]
+						if FOLDABLE_CALL[lop] and insA[later] == a and insC[later] == 2 then
+							callRet[later] = rt
+							break
+						end
+						if touches(later, a) or JUMPS[lop] or TERMINATORS[lop] then break end
+					end
+				end
+			end
+		end
+		local forBoundSkip: { [number]: boolean } = {}
+		for pc = 1, count do
+			local op = OP_NAME[ops[pc]]
+			if op == "forprep1" or op == "forprep" then
+				local a = insA[pc]
+				local lastBound = if op == "forprep1" then a + 1 else a + 2
+				for prev = pc - 1, math.max(1, pc - 4), -1 do
+					local pop = OP_NAME[ops[prev]]
+					if JUMPS[pop] or TERMINATORS[pop] then break end
+					local pa = insA[prev]
+					if not NON_WRITING[pop] and pa >= a and pa <= lastBound and not boxed[pa] and not captured[pa]
+						and (PURE_INLINE_OPS[pop] or ADJACENT_INLINE_OPS[pop]) then
+						forBoundSkip[prev] = true
+					end
+				end
+			end
+		end
+		for _pass = 1, 4 do
+			local changed = false
+			for pc = 1, count do
+				if forBoundSkip[pc] then continue end
+				local op = OP_NAME[ops[pc]]
+				if NON_WRITING[op] then continue end
+				local a, b, c, aux = insA[pc], insB[pc], insC[pc], insAux[pc]
+				if op == "loadn" then
+					markKind(a, "number"); if joinTy(a, "number") then changed = true end
+				elseif op == "loadbool" then
+					markKind(a, "boolean"); if joinTy(a, "boolean") then changed = true end
+				elseif op == "loadnil" then
+					markKind(a, "nil"); if joinTy(a, "any") then changed = true end
+				elseif op == "loadk" or op == "loadkx" then
+					local kt = type(constants[if op == "loadk" then c else aux])
+					markKind(a, kt)
+					if joinTy(a, if EMITTABLE_PRIM[kt] then kt else "any") then changed = true end
+				elseif op == "loadv2" then
+					local kt1, kt2 = type(constants[b]), type(constants[aux])
+					markKind(a, kt1); markKind(c, kt2)
+					if joinTy(a, if EMITTABLE_PRIM[kt1] then kt1 else "any") then changed = true end
+					if joinTy(c, if EMITTABLE_PRIM[kt2] then kt2 else "any") then changed = true end
+				elseif op == "newtable" or op == "duptable" then
+					markKind(a, "table"); if joinTy(a, "any") then changed = true end
+				elseif op == "closure" then
+					markKind(a, "function"); if joinTy(a, "any") then changed = true end
+				elseif NUM_ONLY_OPS[op] then
+					markKind(a, "number"); if joinTy(a, "number") then changed = true end
+				elseif BOOL_ONLY_OPS[op] then
+					markKind(a, "boolean"); if joinTy(a, "boolean") then changed = true end
+				elseif ARITH_NUM_IF_NUM[op] then
+					local ty = "any"
+					if op == "neg" or op == "addk_jump" or BINARY_K[op] ~= nil or op == "mulk_addk" then
+						if regType[b] == "number" then ty = "number" elseif op == "neg" and regType[b] == "vector" then ty = "vector" end
+					elseif op == "subrk" or op == "divrk" then
+						if regType[c] == "number" then ty = "number" end
+					elseif op == "muladd" or op == "mulsub" or op == "add3" or op == "mul3" then
+						if regType[b] == "number" and regType[c] == "number" and regType[aux] == "number" then ty = "number" end
+					elseif op == "muladdk" then
+						if regType[b] == "number" and regType[c] == "number" then ty = "number" end
+					else
+						if regType[b] == "number" and regType[c] == "number" then ty = "number"
+						elseif regType[b] == "vector" and regType[c] == "vector" and (op == "add" or op == "sub" or op == "mul" or op == "div") then ty = "vector" end
+					end
+					if ty ~= "any" then markKind(a, ty) end
+					if joinTy(a, ty) then changed = true end
+				elseif op == "move" then
+					local bt = regType[b]
+					if bt ~= nil then
+						if joinTy(a, bt) then changed = true end
+					end
+				elseif op == "move2" then
+					if regType[b] ~= nil and joinTy(a, regType[b]) then changed = true end
+					if regType[aux] ~= nil and joinTy(c, regType[aux]) then changed = true end
+				elseif op == "move3" then
+					if regType[b] ~= nil and joinTy(a, regType[b]) then changed = true end
+					if regType[c] ~= nil and joinTy(a + 1, regType[c]) then changed = true end
+					if regType[aux] ~= nil and joinTy(a + 2, regType[aux]) then changed = true end
+				elseif op == "getupval" then
+					local ut = upvalType[b]
+					if joinTy(a, if ut ~= nil and EMITTABLE_PRIM[ut] then ut else "any") then changed = true end
+				elseif op == "getimport_call1" or op == "getimport_call2" then
+					local rt = callRet[pc]
+					if rt ~= nil then markKind(a, rt) end
+					if joinTy(a, rt or "any") then changed = true end
+				elseif op == "call" or op == "callinternal" or op == "callself"
+					or op == "callnative0" or op == "callnative1" or op == "callnative2" or op == "callnative3" then
+					if c == 0 then
+						for r = a, maxstack do if joinTy(r, "any") then changed = true end end
+					elseif c == 2 and callRet[pc] ~= nil then
+						local rt = callRet[pc]
+						markKind(a, rt)
+						if joinTy(a, rt) then changed = true end
+					elseif c > 1 then
+						for r = a, a + c - 2 do if joinTy(r, "any") then changed = true end end
+					end
+				elseif op == "forprep1" or op == "forloop1" then
+					markKind(a + 2, "number"); if joinTy(a + 2, "number") then changed = true end
+				elseif op == "forprep" or op == "forloop" then
+					markKind(a + 3, "number"); if joinTy(a + 3, "number") then changed = true end
+				elseif op == "concat" then
+					markKind(a, "string"); if joinTy(a, "string") then changed = true end
+				else
+					local lastW = a
+					if op == "newvararg" then
+						if b == 0 then lastW = maxstack elseif b == 1 then lastW = a - 1 else lastW = a + b - 2 end
+					elseif op == "self" or op == "selfx" then lastW = a + 1
+					elseif op == "forgprep" or op == "forgloop1" then lastW = a + 3
+					elseif op == "forgloop2" then lastW = a + 4
+					elseif op == "forgloop" then lastW = a + 2 + aux
+					elseif RANGE_FROM_A[op] then lastW = maxstack end
+					for r = a, lastW do if joinTy(r, "any") then changed = true end end
+					local w1 = extraWrite1(op, pc)
+					if w1 ~= nil and joinTy(w1, "any") then changed = true end
+					local w2 = extraWrite2(op, pc)
+					if w2 ~= nil and joinTy(w2, "any") then changed = true end
+				end
+			end
+			if not changed then break end
+		end
+		local lstrs = if pmeta ~= nil then pmeta.localTypeStrs else nil
+		for r = proto.numparams + 1, maxstack do
+			if boxed[r] or localFunction[r] or localImport[r] or shadowFunction[r] ~= nil or shadowImport[r] ~= nil then
+				continue
+			end
+			local declared = if lstrs ~= nil then lstrs[r] else nil
+			if declared ~= nil then
+				local ok = true
+				local ks = concreteKinds[r]
+				if ks ~= nil then
+					for kind in ks do
+						if not typeCompatible(declared, kind) then ok = false; break end
+					end
+				end
+				if ok then regEmitType[r] = declared end
+			elseif not upvalMutated[r] and regType[r] ~= nil and EMITTABLE_PRIM[regType[r]] then
+				regEmitType[r] = regType[r]
+			end
+		end
+	end
+
 	local bindings = 0
 
+	type ExitPrep = { kind: string, a: number, lines: { string }, range: string?, header: string?, headerChecked: boolean? }
+	type ExitLoop = { kind: string, a: number, nvars: number }
 	type Exit = {
 		kind: string, to: number?, pre: { string }?, cond: string?, yes: number?, no: number?, yesPrefix: { string }?,
-		prep: { kind: string, a: number, lines: { string }, header: string?, headerChecked: boolean? }?,
-		loop: { kind: string, a: number, nvars: number }?,
+		prep: ExitPrep?,
+		loop: ExitLoop?,
 	}
 	local blockLines: { { string } } = {}
 	local blockExit: { Exit } = {}
@@ -584,17 +1034,17 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 			end
 			useOf[b], defOf[b] = use, def
 			local name = OP_NAME[ops[lastPc]]
-			local out = {}
+			local edges: { number } = {}
 			if TERMINATORS[name] then
 			elseif name == "jump" or name == "forprep" or name == "forprep1" or name == "forgprep" then
-				out[1] = blockAt(target(lastPc))
+				edges[1] = blockAt(target(lastPc))
 			elseif JUMPS[name] then
-				out[1] = blockAt(lastPc + 1)
-				out[2] = blockAt(target(lastPc))
+				edges[1] = blockAt(lastPc + 1)
+				edges[2] = blockAt(target(lastPc))
 			else
-				out[1] = blockAt(lastPc + 1)
+				edges[1] = blockAt(lastPc + 1)
 			end
-			succ[b] = out
+			succ[b] = edges
 		end
 		local liveIn: { { [number]: boolean } } = {}
 		local outs: { { [number]: boolean } } = {}
@@ -603,12 +1053,12 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 		while changed do
 			changed = false
 			for b = blockCount, 1, -1 do
-				local out = outs[b]
+				local outSet = outs[b]
 				for _, t in succ[b] do
 					local tin = liveIn[t]
 					if tin then
 						for r in tin do
-							if not out[r] then out[r] = true; changed = true end
+							if not outSet[r] then outSet[r] = true; changed = true end
 						end
 					end
 				end
@@ -616,7 +1066,7 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 				for r in useOf[b] do
 					if not inSet[r] then inSet[r] = true; changed = true end
 				end
-				for r in out do
+				for r in outSet do
 					if not defOf[b][r] and not inSet[r] then inSet[r] = true; changed = true end
 				end
 			end
@@ -649,9 +1099,6 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 			local open = if field == "b" then insB[nextPc] == 0 else insC[nextPc] == 0
 			return open and not captured[insA[nextPc]]
 		end
-		local function args(a: number, b: number): string
-			return if b == 0 then open(a + 1) else regs(a + 1, a + b - 1)
-		end
 		local function results(a: number, c: number, call: string, pc: number)
 			if c == 0 and consumedNext(pc) then
 				mtExpr = call
@@ -667,7 +1114,9 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 		end
 		local foldedAt: { [number]: number } = {}
 		local bindAt: { [number]: number } = {}
+		local upvalFolded: { [number]: boolean } = {}
 		local fusedTable: { [number]: boolean } = {}
+		local fusedNewtableSkip: { [number]: boolean } = {}
 		local recordSkip: { [number]: boolean } = {}
 		local recordSave: { [number]: string } = {}
 		local recordEmit: { [number]: { targetReg: number, fields: { { key: string, expr: string } } } } = {}
@@ -685,7 +1134,11 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 				producer, source = true, insB[pc]
 			end
 			if producer and not boxed[a] and not (isSelf and boxed[a + 1]) then
-				local immMove = name == "move" and (localImport[insB[pc]] == true or localFunction[insB[pc]] == true)
+				local srcReg = insB[pc]
+				local immMove = (name == "move" and (localImport[srcReg] == true or localFunction[srcReg] == true
+					or (shadowFunction[srcReg] ~= nil and pc > shadowFunction[srcReg])
+					or (shadowImport[srcReg] ~= nil and pc > shadowImport[srcReg])))
+					or (name == "getupval" and upvalImm[srcReg] == true)
 				local foundCall = false
 				for later = pc + 1, last do
 					local laterName = OP_NAME[ops[later]]
@@ -715,7 +1168,7 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 					end
 				end
 				local global = name == "getimport" or name == "getimport3" or name == "getglobal"
-				if global and not foldedAt[pc] and not foundCall and bindings < 40 and maxstack + bindings < 170 then
+				if global and not foldedAt[pc] and not foundCall and bindings < 40 and maxstack + shadowCount + bindings < 170 then
 					for later = pc + 1, last do
 						local laterName = OP_NAME[ops[later]]
 						if FOLDABLE_CALL[laterName] and insA[later] == a then
@@ -725,6 +1178,34 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 						end
 						if touches(later, a) then break end
 					end
+				end
+			elseif (name == "getupval_move" or name == "getupval_move2" or name == "getupval_move_load") and not boxed[a] then
+				local okSrc = insC[pc] ~= a and (name == "getupval_move_load" or insAux[pc] ~= a)
+				if okSrc then
+					local isImm = upvalImm[insB[pc]] == true
+					local scanLimit = if isImm then last else math.min(pc + 1, last)
+					for later = pc + 1, scanLimit do
+						local laterName = OP_NAME[ops[later]]
+						if FOLDABLE_CALL[laterName] and insA[later] == a then
+							calleeOf[later] = upvalExpr[insB[pc]]
+							upvalFolded[pc] = true
+							break
+						end
+						if touches(later, a) then break end
+					end
+				end
+			end
+		end
+		for pc = first, last do
+			if OP_NAME[ops[pc]] == "newtable" and not boxed[insA[pc]] then
+				local a = insA[pc]
+				for later = pc + 1, last do
+					if OP_NAME[ops[later]] == "setlist" and insA[later] == a and insAux[later] == 1 then
+						fusedTable[later] = true
+						fusedNewtableSkip[pc] = true
+						break
+					end
+					if touches(later, a) then break end
 				end
 			end
 		end
@@ -831,12 +1312,25 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 				elseif uName == "return" then
 					local a, b = insA[usePc], insB[usePc]
 					if b ~= 0 and r >= a and r <= a + b - 2 then n += 1 end
+				elseif uName == "setlist" then
+					local a, b, c = insA[usePc], insB[usePc], insC[usePc]
+					if a == r then n += 1 end
+					if c ~= 0 and r > b and r <= b + c - 2 then n += 1 end
+				elseif uName == "forprep1" then
+					local a = insA[usePc]
+					if r == a or r == a + 1 then n += 1 end
+				elseif uName == "forprep" then
+					local a = insA[usePc]
+					if r >= a and r <= a + 2 then n += 1 end
 				end
 				return n
 			end
 			local function canInlineInto(usePc: number, r: number): boolean
 				local uName = OP_NAME[ops[usePc]]
 				if not INLINE_USE_OPS[uName] then return false end
+				if uName == "setlist" then
+					if not fusedTable[usePc] or insC[usePc] == 0 or insA[usePc] == r then return false end
+				end
 				if (uName == "call" or uName == "callinternal" or uName == "callself" or uName == "tailcall" or uName == "tailself" or uName == "return")
 					and insB[usePc] == 0 then
 					return false
@@ -858,6 +1352,10 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 						or uName == "callnative0" or uName == "callnative1" or uName == "callnative2" or uName == "callnative3" then
 						local c = insC[usePc]
 						if c > 1 and r >= insA[usePc] and r <= insA[usePc] + c - 2 then return true end
+					elseif uName == "forprep1" then
+						if r == insA[usePc] or r == insA[usePc] + 1 then return true end
+					elseif uName == "forprep" then
+						if r >= insA[usePc] and r <= insA[usePc] + 2 then return true end
 					elseif not RANGE_FROM_A[uName] then
 						return true
 					end
@@ -958,8 +1456,8 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 						usePc = later
 						break
 					end
-					if name == "getupval" and PURE_READS[OP_NAME[ops[later]]] == nil then safe = false break end
-					if writesReg(later, a) then safe = false break end
+					if name == "getupval" and PURE_READS[OP_NAME[ops[later]]] == nil then safe = false; break end
+					if writesReg(later, a) then safe = false; break end
 					for _, d in deps do
 						if writesReg(later, d) or (captured[d] and PURE_READS[OP_NAME[ops[later]]] == nil) then
 							safe = false
@@ -1000,14 +1498,17 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 			return if b == 0 then open(a + 1) else regsAt(pc, a + 1, a + b - 1)
 		end
 		local exit: Exit? = nil
-		local function cond(pc: number, condition: string, jumpsWhenTrue: boolean, pre: { string }?, yesPrefix: { string }?, loop: any?)
+		local function setExit(e: Exit)
+			exit = e
+		end
+		local function cond(pc: number, condition: string, jumpsWhenTrue: boolean, pre: { string }?, yesPrefix: { string }?, loop: ExitLoop?)
 			local taken, fallthrough = blockAt(target(pc)), blockAt(pc + 1)
-			exit = {
+			setExit({
 				loop = loop,
 				kind = "cond", pre = pre, cond = condition, yesPrefix = yesPrefix,
 				yes = if jumpsWhenTrue then taken else fallthrough,
 				no = if jumpsWhenTrue then fallthrough else taken,
-			}
+			})
 		end
 		for pc = first, last do
 			if inlineSkip[pc] then continue end
@@ -1039,7 +1540,7 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 					calleeOf[bindAt[pc]] = local_
 				else
 					lines[#lines + 1] = `{ra} = {expr}`
-					if localImport[a] and block == 1 then
+					if (localImport[a] or shadowImport[a] == pc) and block == 1 then
 						unwrappedImports[#lines] = `local R{p}_{a} = {expr}`
 					end
 				end
@@ -1056,23 +1557,11 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 			elseif name == "setupval" then
 				lines[#lines + 1] = `{upvalExpr[b]} = {ruse(pc, a)}`
 			elseif name == "newtable" then
-				if recordSkip[pc] then
-				else
-					local fused = false
-					for later = pc + 1, last do
-						if OP_NAME[ops[later]] == "setlist" and insA[later] == a and insAux[later] == 1 then
-							fusedTable[later] = true
-							fused = true
-							break
-						end
-						if touches(later, a) then break end
-					end
-					if not fused then
-						lines[#lines + 1] = if b == 0 then `{ra} = \{\}` else `{ra} = L_create({b})`
-					end
+				if not recordSkip[pc] and not fusedNewtableSkip[pc] then
+					lines[#lines + 1] = if b == 0 then `{ra} = \{\}` else `{ra} = L_create({b})`
 				end
 			elseif name == "duptable" then
-				lines[#lines + 1] = `{ra} = {tableLiteral(constants[aux])}`
+				lines[#lines + 1] = `{ra} = {tableLiteral(constants[aux] :: { [string]: Vm.ScalarConstant })}`
 			elseif name == "gettable" then
 				lines[#lines + 1] = `{ra} = {ruse(pc, b)}[{ruse(pc, c)}]`
 			elseif name == "settable" then
@@ -1092,7 +1581,14 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 					for _, f in rec.fields do
 						parts[#parts + 1] = if isIdentifier(f.key) then `{f.key} = {f.expr}` else `[{literal(f.key)}] = {f.expr}`
 					end
-					lines[#lines + 1] = `{reg(rec.targetReg)} = \{ {table.concat(parts, ", ")} \}`
+					local tr = rec.targetReg
+					if pc + 1 <= last and OP_NAME[ops[pc + 1]] == "return" and insB[pc + 1] == 2 and insA[pc + 1] == tr and not boxed[tr] and not captured[tr] then
+						lines[#lines + 1] = `do return \{ {table.concat(parts, ", ")} \} end`
+						setExit({ kind = "return" })
+						inlineSkip[pc + 1] = true
+					else
+						lines[#lines + 1] = `{reg(tr)} = \{ {table.concat(parts, ", ")} \}`
+					end
 				elseif recordSkip[pc] then
 					local saveName = recordSave[pc]
 					if saveName then
@@ -1115,7 +1611,7 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 					calleeOf[bindAt[pc]] = local_
 				else
 					lines[#lines + 1] = `{ra} = {expr}`
-					if localImport[a] and block == 1 then
+					if (localImport[a] or shadowImport[a] == pc) and block == 1 then
 						unwrappedImports[#lines] = `local R{p}_{a} = {expr}`
 					end
 				end
@@ -1129,7 +1625,7 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 					calleeOf[bindAt[pc]] = local_
 				else
 					lines[#lines + 1] = `{ra} = {expr}`
-					if localImport[a] and block == 1 then
+					if (localImport[a] or shadowImport[a] == pc) and block == 1 then
 						unwrappedImports[#lines] = `local R{p}_{a} = {expr}`
 					end
 				end
@@ -1141,9 +1637,15 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 					lines[#lines + 1] = `do local O = {reg(b)}; {reg(a + 1)} = O; {ra} = {fieldExpr("O", key)} end`
 				end
 			elseif name == "setlist" then
-				local values = if c == 0 then open(b) else regs(b, b + c - 2)
+				local values = if c == 0 then open(b) else regsAt(pc, b, b + c - 2)
 				if fusedTable[pc] then
-					lines[#lines + 1] = `{ra} = \{ {values} \}`
+					if pc + 1 <= last and OP_NAME[ops[pc + 1]] == "return" and insB[pc + 1] == 2 and insA[pc + 1] == a and not boxed[a] and not captured[a] then
+						lines[#lines + 1] = `do return \{ {values} \} end`
+						setExit({ kind = "return" })
+						inlineSkip[pc + 1] = true
+					else
+						lines[#lines + 1] = `{ra} = \{ {values} \}`
+					end
 				elseif c ~= 0 then
 					for i = 0, c - 2 do lines[#lines + 1] = `{ra}[{aux + i}] = {reg(b + i)}` end
 				elseif values ~= "" then
@@ -1176,7 +1678,7 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 			elseif name == "getupval_gettablek" then
 				lines[#lines + 1] = `{ra} = {fieldExpr(upvalExpr[b], constants[c])}`
 			elseif name == "getupval_move" then
-				lines[#lines + 1] = `{ra} = {upvalExpr[b]}`
+				if not upvalFolded[pc] then lines[#lines + 1] = `{ra} = {upvalExpr[b]}` end
 				lines[#lines + 1] = `{reg(c)} = {reg(aux)}`
 			elseif name == "add_gettable" then
 				lines[#lines + 1] = `{ra} = {reg(b)} + {reg(c)}[{reg(aux)}]`
@@ -1215,11 +1717,11 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 				lines[#lines + 1] = `{ra} = {k(b)}`
 				lines[#lines + 1] = `{reg(c)} = {k(aux)}`
 			elseif name == "getupval_move2" then
-				lines[#lines + 1] = `{ra} = {upvalExpr[b]}`
+				if not upvalFolded[pc] then lines[#lines + 1] = `{ra} = {upvalExpr[b]}` end
 				lines[#lines + 1] = `{reg(a + 1)} = {reg(c)}`
 				lines[#lines + 1] = `{reg(a + 2)} = {reg(aux)}`
 			elseif name == "getupval_move_load" then
-				lines[#lines + 1] = `{ra} = {upvalExpr[b]}`
+				if not upvalFolded[pc] then lines[#lines + 1] = `{ra} = {upvalExpr[b]}` end
 				lines[#lines + 1] = `{reg(a + 1)} = {reg(c)}`
 				lines[#lines + 1] = `{reg(a + 2)} = {k(aux)}`
 			elseif name == "move3" then
@@ -1244,7 +1746,7 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 				cond(pc, `{ra}[{reg(b)}] == {k(c)}`, false)
 			elseif name == "addk_jump" then
 				lines[#lines + 1] = `{ra} = {reg(b)} + {k(c)}`
-				exit = { kind = "goto", to = blockAt(target(pc)) }
+				setExit({ kind = "goto", to = blockAt(target(pc)) })
 			elseif name == "mul_settable" then
 				lines[#lines + 1] = `{ra}[{reg(b)}] = {reg(c)} * {reg(aux)}`
 			elseif name == "sub_settable" then
@@ -1282,14 +1784,14 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 				else
 					lines[#lines + 1] = `do return {calleeOf[pc] or ra}({argsAt(pc, a, b)}) end`
 				end
-				exit = { kind = "return" }
+				setExit({ kind = "return" })
 			elseif name == "tailself" then
 				lines[#lines + 1] = `do return {selfName}({argsAt(pc, a, b)}) end`
-				exit = { kind = "return" }
+				setExit({ kind = "return" })
 			elseif name == "return" then
 				local values = if b == 0 then open(a) else regsAt(pc, a, a + b - 2)
 				lines[#lines + 1] = if values == "" then "do return end" else `do return {values} end`
-				exit = { kind = "return" }
+				setExit({ kind = "return" })
 			elseif name == "newvararg" then
 				if b == 0 and consumedNext(pc) then
 					mtExpr = "..."
@@ -1301,39 +1803,65 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 					lines[#lines + 1] = `{regs(a, a + b - 2)} = ...`
 				end
 			elseif name == "closure" then
-				local child = (module.protos :: any)[c]
-				local childUpvals = {}
+				local child = module.protos[c]
+				local childUpvals: { string } = {}
+				local childUpvalImm: { boolean } = {}
+				local childUpvalType: { string? } = {}
+				local childUpvalRet: { string? } = {}
 				local text = { "do" }
 				for i, desc in child.upvals do
 					if desc.kind ~= 0 then
 						childUpvals[i] = upvalExpr[desc.index + 1]
+						childUpvalImm[i] = upvalImm[desc.index + 1] == true
+						childUpvalType[i] = upvalType[desc.index + 1]
+						childUpvalRet[i] = upvalRet[desc.index + 1]
 					elseif boxed[desc.index] then
 						local box = fresh("B")
 						text[#text + 1] = `local {box} = C{p}_{desc.index}`
 						childUpvals[i] = `{box}[1]`
+						childUpvalImm[i] = false
 					else
-						childUpvals[i] = reg(desc.index)
+						local r = desc.index
+						childUpvals[i] = reg(r)
+						local isImm = not upvalMutated[r] and (
+							(r <= proto.numparams and writes[r] == nil)
+							or (not entryLooped and writer[r] ~= nil and writer[r] <= entryEnd and writer[r] < pc)
+						)
+						childUpvalImm[i] = isImm
+						local ps = pstrs
+						local ptype = if r <= proto.numparams and ps ~= nil then ps[r] else nil
+						childUpvalType[i] = regEmitType[r] or ptype
+						if isImm and regRet[r] ~= nil then
+							childUpvalRet[i] = regRet[r]
+						end
 					end
 				end
 				local childSelf = fresh("F")
-				local literalLines = {}
-				emitFunction(module, c, childUpvals, childSelf, literalLines)
+				local literalLines: { string } = {}
+				emitFunction(module, c, childUpvals, childUpvalImm, childUpvalType, childUpvalRet, mutatedUpvals, childSelf, literalLines, emitMeta)
 				local literalText = table.concat(literalLines, "\n")
+				local meta = emitMeta
+				local metaProtos = if meta ~= nil then meta.protos else nil
+				local childMeta = if metaProtos ~= nil then metaProtos[c] else nil
+				local isNativeMod = meta ~= nil and meta.nativeModule == true
+				local nativeAttr = if childMeta ~= nil and childMeta.isNative and not isNativeMod
+					then "@native\n"
+					else ""
 				local usesSelf = string.find(literalText, `%f[%w_]{childSelf}%f[^%w_]`) ~= nil
-				if #text == 1 and not usesSelf then
+				if #text == 1 and not usesSelf and nativeAttr == "" then
 					lines[#lines + 1] = `{ra} = {literalText}`
 				else
 					local wrapped = { table.unpack(text) }
-					wrapped[#wrapped + 1] = "local " .. string.gsub(literalText, "^function", "function " .. childSelf, 1)
+					wrapped[#wrapped + 1] = nativeAttr .. "local " .. string.gsub(literalText, "^function", "function " .. childSelf, 1)
 					wrapped[#wrapped + 1] = `{ra} = {childSelf}`
 					wrapped[#wrapped + 1] = "end"
 					lines[#lines + 1] = table.concat(wrapped, "\n")
 				end
-				if localFunction[a] and block == 1 then
+				if (localFunction[a] or shadowFunction[a] == pc) and block == 1 then
 					local direct = {}
 					for i = 2, #text do direct[#direct + 1] = text[i] end
 					local renamed = string.gsub(literalText, `%f[%w_]{childSelf}%f[^%w_]`, `R{p}_{a}`)
-					direct[#direct + 1] = "local " .. string.gsub(renamed, "^function", `function R{p}_{a}`, 1)
+					direct[#direct + 1] = nativeAttr .. "local " .. string.gsub(renamed, "^function", `function R{p}_{a}`, 1)
 					unwrappedClosures[#lines] = table.concat(direct, "\n")
 				end
 			elseif name == "closeupvals" then
@@ -1341,7 +1869,9 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 					if i >= a then lines[#lines + 1] = `C{p}_{i} = \{ C{p}_{i}[1] \}` end
 				end
 			elseif name == "jump" then
-				exit = { kind = "goto", to = blockAt(target(pc)) }
+				if insJump[pc] ~= 0 then
+					setExit({ kind = "goto", to = blockAt(target(pc)) })
+				end
 			elseif name == "jumpif" then
 				cond(pc, ruse(pc, a), true)
 			elseif name == "jumpifnot" then
@@ -1351,23 +1881,25 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 			elseif BRANCH_K_OPS[name] then
 				cond(pc, `{ruse(pc, b)} {BRANCH_K_OPS[name]} {k(c)}`, false)
 			elseif name == "forprep1" then
-				exit = { kind = "goto", to = blockAt(target(pc)), prep = { kind = "num", a = a, lines = {
-					`do local I, L = L_tonumber({ra}), L_tonumber({reg(a + 1)}); if I == nil then L_error("'for' initial value must be a number", 0) end; if L == nil then L_error("'for' limit must be a number", 0) end; {ra} = I - 1; {reg(a + 1)} = L end`,
-				} } }
+				local initExpr, limitExpr = ruse(pc, a), ruse(pc, a + 1)
+				setExit({ kind = "goto", to = blockAt(target(pc)), prep = { kind = "num", a = a, range = `{initExpr}, {limitExpr}`, lines = {
+					`do local I, L = L_tonumber({initExpr}), L_tonumber({limitExpr}); if I == nil then L_error("'for' initial value must be a number", 0) end; if L == nil then L_error("'for' limit must be a number", 0) end; {ra} = I - 1; {reg(a + 1)} = L end`,
+				} } })
 			elseif name == "forloop1" then
 				cond(pc, `I <= {reg(a + 1)}`, true, { `local I = {ra} + 1` }, { `{ra} = I`, `{reg(a + 2)} = I` }, { kind = "num", a = a, nvars = 1 })
 			elseif name == "forprep" then
-				exit = { kind = "goto", to = blockAt(target(pc)), prep = { kind = "step", a = a, lines = {
-					`do local I, L, T = L_tonumber({ra}), L_tonumber({reg(a + 1)}), L_tonumber({reg(a + 2)}); if I == nil then L_error("'for' initial value must be a number", 0) end; if L == nil then L_error("'for' limit must be a number", 0) end; if T == nil then L_error("'for' step must be a number", 0) end; {ra} = I - T; {reg(a + 1)} = L; {reg(a + 2)} = T end`,
-				} } }
+				local initExpr, limitExpr, stepExpr = ruse(pc, a), ruse(pc, a + 1), ruse(pc, a + 2)
+				setExit({ kind = "goto", to = blockAt(target(pc)), prep = { kind = "step", a = a, range = `{initExpr}, {limitExpr}, {stepExpr}`, lines = {
+					`do local I, L, T = L_tonumber({initExpr}), L_tonumber({limitExpr}), L_tonumber({stepExpr}); if I == nil then L_error("'for' initial value must be a number", 0) end; if L == nil then L_error("'for' limit must be a number", 0) end; if T == nil then L_error("'for' step must be a number", 0) end; {ra} = I - T; {reg(a + 1)} = L; {reg(a + 2)} = T end`,
+				} } })
 			elseif name == "forloop" then
 				cond(pc, `(if T >= 0 then I <= {reg(a + 1)} else I >= {reg(a + 1)})`, true,
 					{ `local T = {reg(a + 2)}`, `local I = {ra} + T` }, { `{ra} = I`, `{reg(a + 3)} = I` },
 					{ kind = "step", a = a, nvars = 1 })
 			elseif name == "forgprep" then
-				exit = { kind = "goto", to = blockAt(target(pc)), prep = { kind = "gen", a = a, lines = {
+				setExit({ kind = "goto", to = blockAt(target(pc)), prep = { kind = "gen", a = a, lines = {
 					`{regs(a, a + 2)} = L_forgprep({regs(a, a + 2)})`,
-				} } }
+				} } })
 			elseif name == "forgloop" or name == "forgloop1" or name == "forgloop2" then
 				local nvars = if name == "forgloop1" then 1 elseif name == "forgloop2" then 2 else aux
 				local names = {}
@@ -1381,7 +1913,7 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 			end
 		end
 		blockLines[block] = lines
-		blockExit[block] = exit or { kind = "goto", to = blockAt(last + 1) }
+		blockExit[block] = if exit ~= nil then exit else ({ kind = "goto", to = blockAt(last + 1) } :: Exit)
 	end
 	for block = 1, blockCount do emitBlock(block) end
 	blockLines[endBlock] = { "do return end" }
@@ -1588,7 +2120,7 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 			if native[block] == nil then
 				local shape = loopShape(block)
 				if shape then
-					local outside, clean
+					local outside: { [number]: number }?, clean: boolean
 					if shape.bodyStart == shape.test then
 						outside, clean = {}, true
 					else
@@ -1603,7 +2135,7 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 					if clean then
 						native[block] = shape
 						consumed[shape.test] = true
-						local into = 1 + ((outside :: any)[shape.after] or 0)
+						local into = 1 + (if outside ~= nil then (outside[shape.after] or 0) else 0)
 						if shape.after ~= 1 and shape.after ~= endBlock and into == extPreds(shape.after) and not inlined(shape.after)
 							and not (whileMembers[shape.after] and whileMembers[shape.after][block])
 							and not follows[shape.after] then
@@ -1620,17 +2152,17 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 				local outNo, seenNo = region(e.no :: number, {})
 				local disjoint = not seenYes[block] and not seenNo[block]
 				for b in seenYes do
-					if seenNo[b] then disjoint = false break end
+					if seenNo[b] then disjoint = false; break end
 				end
 				if outYes and outNo and disjoint then
 					local join: number? = nil
-					local count = 0
+					local joinCount = 0
 					local single = true
-					for _, out in { outYes, outNo } do
-						for t, n in out do
+					for _, branchOut in { outYes, outNo } do
+						for t, n in branchOut do
 							if join == nil or join == t then
 								join = t
-								count += n
+								joinCount += n
 							else
 								single = false
 							end
@@ -1638,7 +2170,7 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 					end
 					if single and join ~= nil and join ~= 1 and join ~= block and join ~= endBlock and not consumed[join]
 						and not (whileMembers[join] and whileMembers[join][block])
-						and count == extPreds(join) and not inlined(join) and not follows[join] then
+						and joinCount == extPreds(join) and not inlined(join) and not follows[join] then
 						diamond[block] = join
 						follows[join] = true
 						followOwner[join] = block
@@ -1749,16 +2281,16 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 	end
 	local function emitNativeFor(block: number, loop: Loop, indent: string, atLoopTail: boolean?)
 		local exit = blockExit[block]
-		local prep = exit.prep :: any
+		local prep = exit.prep :: ExitPrep
 		local testExit = blockExit[loop.test]
-		local nvars = (testExit.loop :: any).nvars
+		local nvars = (testExit.loop :: ExitLoop).nvars
 		local a = prep.a
 		local function direct(r: number): boolean
 			return not captured[r] and not tableMode
 		end
 		if prep.kind == "num" or prep.kind == "step" then
 			local visible = if prep.kind == "num" then a + 2 else a + 3
-			local range = if prep.kind == "num" then `{reg(a)}, {reg(a + 1)}` else `{reg(a)}, {reg(a + 1)}, {reg(a + 2)}`
+			local range = prep.range or (if prep.kind == "num" then `{reg(a)}, {reg(a + 1)}` else `{reg(a)}, {reg(a + 1)}, {reg(a + 2)}`)
 			if direct(visible) then
 				emit(indent, `for {reg(visible)} = {range} do`)
 			else
@@ -1817,7 +2349,7 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 		local exit = blockExit[block]
 		local loop = native[block]
 		if loop then
-			local prep = exit.prep :: any
+			local prep = exit.prep :: ExitPrep
 			if prep.kind == "gen" and not prep.headerChecked then
 				prep.headerChecked = true
 				prep.header = iteratorHeader(block, prep.a)
@@ -1932,7 +2464,10 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 	else
 		local locals = {}
 		for i = proto.numparams + 1, maxstack do
-			if not boxed[i] and not localFunction[i] and not localImport[i] and used(`R{p}_{i}`) then locals[#locals + 1] = `R{p}_{i}` end
+			if not boxed[i] and not localFunction[i] and not localImport[i] and used(`R{p}_{i}`) then
+				local ty = regEmitType[i]
+				locals[#locals + 1] = if ty ~= nil then `R{p}_{i}: {ty}` else `R{p}_{i}`
+			end
 		end
 		for first = 1, #locals, 50 do
 			out[#out + 1] = `local {table.concat(locals, ", ", first, math.min(first + 49, #locals))}`
@@ -1949,7 +2484,7 @@ end
 local OPENERS: { [string]: boolean } = { ["function"] = true, ["do"] = true, ["then"] = true, ["repeat"] = true }
 local CLOSERS: { [string]: boolean } = { ["end"] = true, ["until"] = true }
 local function formatLuau(code: string): string
-	local out = {}
+	local out: { string } = {}
 	local depth = 0
 	for line in string.gmatch(code .. "\n", "([^\n]*)\n") do
 		local text = string.match(line, "^%s*(.-)%s*$") :: string
@@ -2005,20 +2540,25 @@ local function formatLuau(code: string): string
 	return table.concat(out, "\n")
 end
 
-function Emit.bytecode(bc: buffer): string
+function Emit.bytecode(bc: buffer, emitMeta: EmitMeta?): string
 	local module = Vm.deserialize(bc)
 	nameCounter = 0
 	table.clear(globalNames)
 	collided = false
 	local out = {}
 	local main = fresh("F")
+	local mutatedUpvals = computeMutatedUpvals(module)
 	local literalLines = {}
-	emitFunction(module, module.mainId, {}, main, literalLines)
+	emitFunction(module, module.mainId, {}, {}, {}, {}, mutatedUpvals, main, literalLines, emitMeta)
 	literalLines[1] = "local " .. string.gsub(literalLines[1], "^function", "function " .. main, 1)
 	out[#out + 1] = table.concat(literalLines, "\n")
 	out[#out + 1] = `return {main}(...)`
 	local bodyCode = table.concat(out, "\n")
-	local prelude = { "-- Emitted by Lamia." }
+	local prelude: { string } = {}
+	if emitMeta ~= nil and emitMeta.nativeModule then
+		prelude[#prelude + 1] = "--!native"
+	end
+	prelude[#prelude + 1] = "-- Emitted by Lamia."
 	for _, part in PRELUDE_PARTS do
 		if string.find(bodyCode, `%f[%w_]{part[1]}%f[^%w_]`) then prelude[#prelude + 1] = part[2] end
 	end
@@ -2028,7 +2568,7 @@ function Emit.bytecode(bc: buffer): string
 end
 
 local function luauString(value: string): string
-	local parts = table.create(#value + 2)
+	local parts: { string } = {}
 	parts[1] = '"'
 	for i = 1, #value do
 		local b = string.byte(value, i)
