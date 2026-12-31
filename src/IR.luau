@@ -39,6 +39,34 @@ export type Insn = {
 	__internal: boolean?,
 }
 
+export type FastExprNode = {
+	tag: number,
+	a: number?,
+	b: number?,
+	c: number?,
+	list: { number }?,
+	list2: { number }?,
+}
+
+export type FastCtrlNode = {
+	tag: number,
+	a: number?,
+	b: number?,
+	c: number?,
+	d: number?,
+	e: number?,
+	line: number?,
+	list: { number }?,
+}
+
+export type FastPlan = {
+	exprs: { FastExprNode },
+	ctrls: { FastCtrlNode },
+	rootCtrl: number,
+	firstLine: number,
+	flags: number,
+}
+
 export type Proto = {
 	id: number,
 	numparams: number,
@@ -56,6 +84,7 @@ export type Proto = {
 	localTypeStrs: { [number]: string }?,
 	returnType: TypeInfo.Type?,
 	returnTypeStr: string?,
+	fastPlan: FastPlan?,
 	__upvalCache: { [Syntax.AstLocal]: number }?,
 }
 
@@ -66,6 +95,9 @@ export type Module = {
 	nativeModule: boolean?,
 	strictMode: boolean?,
 	hasTypes: boolean?,
+	hasEnvEscape: boolean?,
+	usesFenv: boolean?,
+	usedStdlibRoots: { string }?,
 }
 
 return {}

@@ -2,8 +2,14 @@
 --!native
 
 local IR = require("./IR")
+local Constants = require("./Constants")
 local DeadStore = require("./DeadStore")
 local ConstantPool = require("./ConstantPool")
+
+local bit32_btest = bit32.btest
+local math_max = math.max
+local math_min = math.min
+local table_sort = table.sort
 
 type Module = IR.Module
 type Proto = IR.Proto
@@ -116,7 +122,7 @@ function FuseISA.optimize(module: Module, proto: Proto, pool: ConstantPool.Pool?
 			local base = i1.a :: number
 			local k1 = i1.b :: number
 			local k2 = i1.aux :: number
-			local limit = math.min(n, k + 6)
+			local limit = math_min(n, k + 6)
 			for callK = k + 1, limit do
 				local callPc = real[callK]
 				local ic = code[callPc]
@@ -714,6 +720,821 @@ function FuseISA.optimize(module: Module, proto: Proto, pool: ConstantPool.Pool?
 			idx += 1
 		end
 	end
+end
+
+local BRANCH_SET: { [string]: boolean } = {
+	jumpif = true, jumpifnot = true,
+	jumpifnoteq = true, jumpifnotne = true, jumpifnotlt = true, jumpifnotle = true, jumpifnotgt = true, jumpifnotge = true,
+	jumpifnoteqk = true, jumpifnotnek = true, jumpifnotltk = true, jumpifnotlek = true, jumpifnotgtk = true, jumpifnotgek = true,
+	jumpnumifnoteq = true, jumpnumifnotne = true, jumpnumifnotlt = true, jumpnumifnotle = true, jumpnumifnotgt = true, jumpnumifnotge = true,
+	jumpnumifnoteqk = true, jumpnumifnotnek = true, jumpnumifnotltk = true, jumpnumifnotlek = true, jumpnumifnotgtk = true, jumpnumifnotgek = true,
+	gettable_jlt = true, gettable_jeqk = true,
+}
+
+local TERMINATOR_SET: { [string]: boolean } = {
+	["return"] = true, tailcall = true, tailself = true,
+}
+
+local NO_WRITE_A: { [string]: boolean } = {
+	nop = true, jump = true, setglobal = true, setupval = true,
+	settable = true, settablek = true, settablen = true, setlist = true,
+	closeupvals = true, fastcall_void2 = true, fastcall_void3 = true,
+	add_settablek = true, mul_settable = true, sub_settable = true, mulsub_settable = true,
+	gettable_settable = true,
+}
+
+local function lookupBuiltinId(root: any, field: any): number?
+	if type(root) ~= "string" or type(field) ~= "string" then
+		return nil
+	end
+	local key = if root == "" then field else `{root}.{field}`
+	return Constants.BUILTIN_ID[key]
+end
+
+local function insnReadsReg(insn: Insn, r: number): boolean
+	local op = insn.op
+	if op == "nop" or op == "jump" or op == "loadk" or op == "loadn" or op == "loadnil" or op == "loadbool" or op == "loadv2"
+		or op == "getglobal" or op == "getimport" or op == "getimport3" or op == "getupval" or op == "newtable"
+		or op == "duptable" or op == "closure" or op == "newvararg" then
+		return false
+	end
+	if op == "settable" or op == "settablek" or op == "settablen" or op == "setglobal" or op == "setupval"
+		or op == "jumpif" or op == "jumpifnot" or op == "add_settablek" or op == "mul_settable"
+		or op == "sub_settable" or op == "mulsub_settable" or op == "gettable_settable"
+		or op == "gettable_jlt" or op == "gettable_jeqk" or op == "muladdnumk" or op == "fastcall_void2" then
+		if insn.a == r then return true end
+	elseif op == "fastcall_void3" then
+		local a = insn.a :: number
+		if r >= a and r <= a + 2 then return true end
+	elseif op == "fastcall3" then
+		local b = insn.b :: number
+		if r >= b and r <= b + 2 then return true end
+	elseif op == "call" or op == "callinternal" or op == "callself" or op == "tailcall" or op == "tailself"
+		or op == "callnative0" or op == "callnative1" or op == "callnative2" or op == "callnative3"
+		or op == "return" or op == "setlist" or op == "concat" then
+		local a = insn.a :: number
+		if r >= a then return true end
+	elseif op == "getimport_call2" then
+		local a = insn.a :: number
+		if r == a + 1 or r == a + 2 then return true end
+	end
+	if Constants.B_KIND[op] == "r" and insn.b == r then return true end
+	if Constants.C_KIND[op] == "r" and insn.c == r then return true end
+	if Constants.AUX_FMT[op] == "r" and insn.aux == r then return true end
+	return false
+end
+
+local function insnWritesReg(insn: Insn, r: number): boolean
+	local op = insn.op
+	if NO_WRITE_A[op] or BRANCH_SET[op] or TERMINATOR_SET[op] then
+		return false
+	end
+	local a = insn.a
+	if a == nil then return false end
+	if op == "call" or op == "callinternal" or op == "callself"
+		or op == "callnative0" or op == "callnative1" or op == "callnative2" or op == "callnative3" then
+		local c = insn.c or 1
+		if c == 0 then return r >= a end
+		return r >= a and r < a + c - 1
+	elseif op == "fastcall3" then
+		local rc = insn.aux or 1
+		return r >= a and r < a + rc
+	elseif op == "move2" then
+		return r == a or r == insn.c
+	elseif op == "move3" or op == "getupval_move2" or op == "getupval_move_load" then
+		return r >= a and r <= a + 2
+	elseif op == "getupval_move" then
+		return r == a or r == insn.c
+	elseif op == "loadv2" then
+		return r == a or r == insn.c
+	elseif op == "gettablek_pair" or op == "subk_move" or op == "self" then
+		return r == a or r == a + 1
+	elseif op == "newvararg" then
+		local b = insn.b or 0
+		if b == 0 then return r >= a end
+		return r >= a and r < a + b - 1
+	elseif op == "forprep1" or op == "forloop1" then
+		return r >= a and r <= a + 2
+	elseif op == "forprep" or op == "forloop" then
+		return r >= a and r <= a + 3
+	elseif op == "forgprep" or op == "forgloop" or op == "forgloop1" or op == "forgloop2" then
+		return r >= a
+	end
+	return r == a
+end
+
+local function fuseProtoFastcalls(
+	module: Module,
+	proto: Proto,
+	upvalBuiltins: { [number]: number }?,
+	writtenGlobals: { [any]: boolean },
+	usedRoots: { [string]: boolean },
+	pool: ConstantPool.Pool
+): boolean
+	local code = proto.code
+	local count = #code
+	if count == 0 then return false end
+
+	local constants = module.constants
+	local caps = Constants.BUILTIN_CAPS
+	local roots = Constants.BUILTIN_ROOT
+	local liveness = DeadStore.analyzeLiveness(module, proto)
+	local isLiveAfter = liveness.isLiveAfter
+	local isCaptured = liveness.isCaptured
+
+	local isTarget: { [number]: boolean } = {}
+	for pc = 1, count do
+		local t = code[pc].target
+		if t ~= nil then isTarget[t] = true end
+	end
+
+	local knownCallTop: { [number]: number } = {}
+	local changed = false
+
+	local function recordRoot(bid: number)
+		usedRoots[roots[bid]] = true
+	end
+
+	local function canConsumeC0(pc: number, a: number): boolean
+		if pc + 1 > count or isTarget[pc + 1] then return false end
+		local nxt = code[pc + 1]
+		if (nxt.op == "call" or nxt.op == "callinternal") and nxt.b == 0 and (nxt.a :: number) < a then
+			return true
+		end
+		return false
+	end
+
+	for pc = 1, count do
+		local insn = code[pc]
+		local op = insn.op
+		if op == "getimport_call1" then
+			local root = constants[insn.b :: number]
+			local field = constants[insn.aux :: number]
+			if type(root) == "string" and not writtenGlobals[root] then
+				local bid = lookupBuiltinId(root, field)
+				if bid ~= nil and bit32_btest(caps[bid], Constants.CAP_F1) then
+					insn.op = "fastcall1"
+					insn.b = insn.c
+					insn.c = bid
+					insn.aux = nil
+					recordRoot(bid)
+					changed = true
+				end
+			end
+		elseif op == "getimport_call2" then
+			local root = constants[insn.b :: number]
+			local field = constants[insn.c :: number]
+			if type(root) == "string" and not writtenGlobals[root] then
+				local bid = lookupBuiltinId(root, field)
+				if bid ~= nil and bit32_btest(caps[bid], Constants.CAP_F2) then
+					local a = insn.a :: number
+					insn.op = "fastcall2"
+					insn.b = a + 1
+					insn.c = a + 2
+					insn.aux = bid
+					recordRoot(bid)
+					changed = true
+				end
+			end
+		elseif upvalBuiltins ~= nil and pc + 1 <= count and not isTarget[pc + 1] then
+			local nxt = code[pc + 1]
+			local nop = nxt.op
+			local a = insn.a :: number
+			if op == "getupval_move_load" then
+				local bid = upvalBuiltins[insn.b :: number]
+				if bid ~= nil and bit32_btest(caps[bid], Constants.CAP_F2K)
+					and (nop == "callnative2" or (nop == "call" and nxt.b == 3))
+					and nxt.a == a and (nxt.c == 2 or (nxt.c == 0 and canConsumeC0(pc + 1, a))) then
+					local kIdx = insn.aux :: number
+					local isC0 = nxt.c == 0
+					-- C=0 feeds pc+2 (B=0) with top=a+1, so a+1..a+2 are unread by pc+2.
+					local livePc = if isC0 then pc + 2 else pc + 1
+					if kIdx <= 256 and not isLiveAfter(livePc, a + 1) and not isLiveAfter(livePc, a + 2)
+						and not isCaptured(a + 1) and not isCaptured(a + 2) then
+						insn.op = "fastcall2k"
+						insn.b = insn.c
+						insn.c = kIdx
+						insn.aux = bid
+						rewriteNop(nxt)
+						if isC0 then knownCallTop[pc] = a + 1 end
+						recordRoot(bid)
+						changed = true
+					end
+				end
+			elseif op == "getupval_move2" then
+				local bid = upvalBuiltins[insn.b :: number]
+				if bid ~= nil and bit32_btest(caps[bid], Constants.CAP_F2)
+					and (nop == "callnative2" or (nop == "call" and nxt.b == 3))
+					and nxt.a == a and (nxt.c == 2 or (nxt.c == 0 and canConsumeC0(pc + 1, a))) then
+					local isC0 = nxt.c == 0
+					-- C=0 feeds pc+2 (B=0) with top=a+1, so a+1..a+2 are unread by pc+2.
+					local livePc = if isC0 then pc + 2 else pc + 1
+					if not isLiveAfter(livePc, a + 1) and not isLiveAfter(livePc, a + 2)
+						and not isCaptured(a + 1) and not isCaptured(a + 2) then
+						insn.op = "fastcall2"
+						insn.b = insn.c
+						insn.c = insn.aux
+						insn.aux = bid
+						rewriteNop(nxt)
+						if isC0 then knownCallTop[pc] = a + 1 end
+						recordRoot(bid)
+						changed = true
+					end
+				end
+			elseif op == "getupval_move" and insn.c == a + 1 then
+				local bid = upvalBuiltins[insn.b :: number]
+				if bid ~= nil and bit32_btest(caps[bid], Constants.CAP_F1)
+					and (nop == "callnative1" or (nop == "call" and nxt.b == 2))
+					and nxt.a == a and (nxt.c == 2 or (nxt.c == 0 and canConsumeC0(pc + 1, a))) then
+					local isC0 = nxt.c == 0
+					-- C=0 feeds pc+2 (B=0) with top=a+1, so a+1..a+2 are unread by pc+2.
+					local livePc = if isC0 then pc + 2 else pc + 1
+					if not isLiveAfter(livePc, a + 1) and not isCaptured(a + 1) then
+						insn.op = "fastcall1"
+						insn.b = insn.aux
+						insn.c = bid
+						insn.aux = nil
+						rewriteNop(nxt)
+						if isC0 then knownCallTop[pc] = a + 1 end
+						recordRoot(bid)
+						changed = true
+					end
+				end
+			end
+		end
+	end
+
+	for pc = 1, count do
+		local insn = code[pc]
+		local op = insn.op
+		if op == "call" or op == "callnative1" or op == "callnative2" or op == "callnative3" then
+			local a = insn.a :: number
+			local res = insn.c :: number
+			local argc: number
+			if op == "callnative1" then
+				argc = 1
+			elseif op == "callnative2" then
+				argc = 2
+			elseif op == "callnative3" then
+				argc = 3
+			else
+				local b = insn.b :: number
+				if b == 0 then
+					local prevNonNop = pc - 1
+					while prevNonNop >= 1 and code[prevNonNop].op == "nop" do
+						prevNonNop -= 1
+					end
+					local kt = if prevNonNop >= 1 then knownCallTop[prevNonNop] else nil
+					if kt ~= nil and kt > a + 1 then
+						argc = kt - a - 1
+					else
+						argc = -1
+					end
+				else
+					argc = b - 1
+				end
+			end
+			local okRes = res == 1 or res == 2 or res == 5 or (res == 0 and canConsumeC0(pc, a))
+			if argc >= 1 and argc <= 3 and okRes then
+				local limit = math_max(1, pc - 24)
+				local prev = pc - 1
+				while prev >= limit do
+					if isTarget[prev + 1] then break end
+					local pi = code[prev]
+					local pop = pi.op
+					if pop == "nop" then
+						prev -= 1
+						continue
+					end
+					if BRANCH_SET[pop] or TERMINATOR_SET[pop] or pop == "jump" or pop == "addk_jump"
+						or pop == "forprep1" or pop == "forloop1" or pop == "forprep" or pop == "forloop"
+						or pop == "forgprep" or pop == "forgloop" or pop == "forgloop1" or pop == "forgloop2" then
+						break
+					end
+					if insnWritesReg(pi, a) then
+						local bid: number? = nil
+						if pop == "getupval" and pi.a == a and upvalBuiltins ~= nil then
+							bid = upvalBuiltins[pi.b :: number]
+						elseif pop == "getimport" and pi.a == a then
+							local root = constants[pi.b :: number]
+							local field = constants[pi.aux :: number]
+							if type(root) == "string" and not writtenGlobals[root] then
+								bid = lookupBuiltinId(root, field)
+							end
+						elseif pop == "getglobal" and pi.a == a then
+							local gname = constants[pi.aux :: number]
+							if type(gname) == "string" and not writtenGlobals[gname] then
+								bid = lookupBuiltinId("", gname)
+							end
+						end
+						if bid ~= nil then
+							local safe = not isCaptured(a)
+							if safe and res == 1 and isLiveAfter(pc, a) then
+								safe = false
+							end
+							if safe then
+								for mid = prev + 1, pc - 1 do
+									if insnReadsReg(code[mid], a) then
+										safe = false
+										break
+									end
+								end
+							end
+							if safe then
+								local cap = caps[bid]
+								local fused = false
+								if res == 1 then
+									if argc == 2 and bit32_btest(cap, Constants.CAP_V2) then
+										insn.op = "fastcall_void2"
+										insn.a = a + 1
+										insn.b = a + 2
+										insn.c = bid
+										insn.aux = nil
+										fused = true
+									elseif argc == 3 and bit32_btest(cap, Constants.CAP_V3) then
+										insn.op = "fastcall_void3"
+										insn.a = a + 1
+										insn.b = bid
+										insn.c = 0
+										insn.aux = nil
+										fused = true
+									end
+								elseif res == 5 then
+									if argc == 3 and bit32_btest(cap, Constants.CAP_F3_RET4) then
+										insn.op = "fastcall3"
+										insn.b = a + 1
+										insn.c = bid
+										insn.aux = 4
+										fused = true
+									end
+								else
+									local isC0 = res == 0
+									if argc == 1 and bit32_btest(cap, Constants.CAP_F1) then
+										insn.op = "fastcall1"
+										insn.b = a + 1
+										insn.c = bid
+										insn.aux = nil
+										fused = true
+									elseif argc == 2 and bit32_btest(cap, Constants.CAP_F2) then
+										insn.op = "fastcall2"
+										insn.b = a + 1
+										insn.c = a + 2
+										insn.aux = bid
+										fused = true
+									elseif argc == 3 and bit32_btest(cap, Constants.CAP_F3) then
+										insn.op = "fastcall3"
+										insn.b = a + 1
+										insn.c = bid
+										insn.aux = 1
+										fused = true
+									end
+									if fused and isC0 then
+										knownCallTop[pc] = a + 1
+									end
+								end
+								if fused then
+									rewriteNop(pi)
+									recordRoot(bid)
+									changed = true
+								end
+							end
+						end
+						break
+					end
+					if insnReadsReg(pi, a) then break end
+					prev -= 1
+				end
+			end
+		end
+	end
+	for pc = 2, count do
+		local insn = code[pc]
+		local op = insn.op
+		if (op == "call" or op == "callinternal" or op == "callself" or op == "tailcall" or op == "tailself") and insn.b == 0 then
+			local prev = pc - 1
+			while prev >= 1 and code[prev].op == "nop" do
+				prev -= 1
+			end
+			local kt = if prev >= 1 then knownCallTop[prev] else nil
+			if kt ~= nil and kt > (insn.a :: number) then
+				insn.b = kt - (insn.a :: number)
+				changed = true
+			end
+		end
+	end
+	return changed
+end
+
+local function fuseProtoWholeLoops(module: Module, proto: Proto, pool: ConstantPool.Pool): boolean
+	local code = proto.code
+	local count = #code
+	if count < 3 then return false end
+
+	local liveness = DeadStore.analyzeLiveness(module, proto)
+	local isLiveAfter = liveness.isLiveAfter
+	local isCaptured = liveness.isCaptured
+
+	local isTarget: { [number]: boolean } = {}
+	for pc = 1, count do
+		local t = code[pc].target
+		if t ~= nil then isTarget[t] = true end
+	end
+
+	local changed = false
+	for lp = 1, count do
+		local lpi = code[lp]
+		local lpop = lpi.op
+		if lpop ~= "forprep1" and lpop ~= "forprep" then continue end
+		local le = lpi.target
+		if le == nil or le <= lp or le > count then continue end
+		local lei = code[le]
+		local stepKind = if lpop == "forprep1" then 1 else 2
+		local expectedEnd = if stepKind == 1 then "forloop1" else "forloop"
+		if lei.op ~= expectedEnd or lei.a ~= lpi.a or lei.target ~= lp + 1 then continue end
+
+		local clean = true
+		for q = 1, count do
+			if q < lp or q > le then
+				local d = code[q].target
+				if d ~= nil and d > lp and d <= le then
+					clean = false
+					break
+				end
+			end
+		end
+		if not clean then continue end
+
+		local lpA = lpi.a :: number
+		local vis = if stepKind == 1 then lpA + 2 else lpA + 3
+		if isCaptured(lpA) or isCaptured(vis) then continue end
+
+		local bodyPcs: { number } = {}
+		local straight = true
+		for i = lp + 1, le - 1 do
+			local bi = code[i]
+			local bop = bi.op
+			if bop == "nop" then continue end
+			if insnReadsReg(bi, lpA) or BRANCH_SET[bop] or TERMINATOR_SET[bop]
+				or bop == "jump" or bop == "addk_jump"
+				or bop == "forprep1" or bop == "forprep" or bop == "forgprep"
+				or (i > lp + 1 and isTarget[i]) then
+				straight = false
+				break
+			end
+			bodyPcs[#bodyPcs + 1] = i
+			if #bodyPcs > 3 then
+				straight = false
+				break
+			end
+		end
+		if not straight then continue end
+
+		local fused = false
+		if #bodyPcs == 1 then
+			local i1 = code[bodyPcs[1]]
+			local op1 = i1.op
+			local a1, b1, c1, x1 = i1.a :: number, i1.b :: number, i1.c :: number, i1.aux
+			if op1 == "mulsub_settable" and stepKind == 1 and b1 == vis
+				and a1 ~= vis and c1 ~= vis and x1 ~= vis
+				and not isCaptured(a1) and not isCaptured(c1) and not isCaptured(x1 :: number) then
+				lpi.op = "for_mulsub_settable"
+				lpi.b = a1
+				lpi.c = c1
+				lpi.aux = x1
+				fused = true
+			elseif op1 == "gettable_settable" and b1 == vis and x1 == vis
+				and a1 ~= vis and c1 ~= vis
+				and not isCaptured(a1) and not isCaptured(c1) then
+				lpi.op = "for_copy_table"
+				lpi.b = a1
+				lpi.c = c1
+				lpi.aux = stepKind
+				fused = true
+			elseif op1 == "settable" and c1 == vis and b1 ~= vis and a1 ~= vis
+				and not isCaptured(b1) and not isCaptured(a1) then
+				lpi.op = "for_fill_reg"
+				lpi.b = b1
+				lpi.c = a1
+				lpi.aux = stepKind
+				fused = true
+			elseif op1 == "add_gettable" and b1 == a1 and x1 == vis and c1 ~= vis and a1 ~= vis
+				and not isCaptured(a1) and not isCaptured(c1) then
+				lpi.op = "for_sum_table"
+				lpi.b = a1
+				lpi.c = c1
+				lpi.aux = stepKind
+				fused = true
+			elseif (op1 == "mul_settable" or op1 == "sub_settable") and b1 == vis
+				and a1 ~= vis and c1 ~= vis and x1 ~= vis
+				and not isCaptured(a1) and not isCaptured(c1) and not isCaptured(x1 :: number) then
+				lpi.op = if op1 == "mul_settable" then "for_mul_settable" else "for_sub_settable"
+				lpi.b = a1
+				lpi.c = c1
+				lpi.aux = (x1 :: number) + stepKind * 256
+				fused = true
+			end
+		elseif #bodyPcs == 2 then
+			local i1 = code[bodyPcs[1]]
+			local i2 = code[bodyPcs[2]]
+			if i2.op == "settable" and i2.a == i1.a and i2.c == vis
+				and i2.b ~= vis and i2.b ~= i1.a
+				and not isCaptured(i2.b :: number) and not isCaptured(i1.a :: number)
+				and not isLiveAfter(le, i1.a :: number) then
+				local kIdx = loadConstIndex(i1, pool)
+				if kIdx ~= nil and kIdx <= 256 then
+					lpi.op = "for_fill_const"
+					lpi.b = i2.b
+					lpi.c = kIdx
+					lpi.aux = stepKind
+					fused = true
+				end
+			end
+		elseif #bodyPcs == 3 and stepKind == 1 then
+			local i1, i2, i3 = code[bodyPcs[1]], code[bodyPcs[2]], code[bodyPcs[3]]
+			local op1, op2, op3 = i1.op, i2.op, i3.op
+			if op1 == "gettable2" and op2 == "gettable2" and op3 == "muladd"
+				and i1.aux == vis and i2.c == vis
+				and i3.a == i3.aux
+				and ((i3.b == i1.a and i3.c == i2.a) or (i3.b == i2.a and i3.c == i1.a))
+				and i1.b ~= i3.a and i1.c ~= i3.a and i2.b ~= i3.a and i2.aux ~= i3.a
+				and not isCaptured(i3.a :: number) and not isCaptured(i1.b :: number) and not isCaptured(i1.c :: number)
+				and not isCaptured(i2.b :: number) and not isCaptured(i2.aux :: number)
+				and not isLiveAfter(le, i1.a :: number) and not isLiveAfter(le, i2.a :: number) then
+				local matA = i1.b :: number
+				local idxI = i1.c :: number
+				local matB = i2.b :: number
+				local idxJ = i2.aux :: number
+				if matA < 256 and idxI < 256 and matB < 256 and idxJ < 256 then
+					lpi.op = "for_matmul_dot"
+					lpi.b = i3.a
+					lpi.c = 0
+					lpi.aux = matA + idxI * 256 + matB * 65536 + idxJ * 16777216
+					fused = true
+				end
+			elseif op1 == "gettable" and op2 == "gettable" and op3 == "muladd"
+				and i1.c == vis and i2.c == vis
+				and i3.a == i3.aux
+				and ((i3.b == i1.a and i3.c == i2.a) or (i3.b == i2.a and i3.c == i1.a))
+				and i1.b ~= i3.a and i2.b ~= i3.a
+				and not isCaptured(i3.a :: number) and not isCaptured(i1.b :: number) and not isCaptured(i2.b :: number)
+				and not isLiveAfter(le, i1.a :: number) and not isLiveAfter(le, i2.a :: number) then
+				lpi.op = "for_vec_dot"
+				lpi.b = i3.a
+				lpi.c = i1.b
+				lpi.aux = i2.b
+				fused = true
+			end
+		end
+
+		if fused then
+			lpi.target = nil
+			lpi._tref = nil
+			for k = lp + 1, le do
+				rewriteNop(code[k])
+			end
+			changed = true
+		end
+	end
+	return changed
+end
+
+function FuseISA.optimizeModule(module: Module, pool: ConstantPool.Pool?)
+	local cpool = pool or ConstantPool.new(module.constants)
+	local constants = module.constants
+
+	local usesFenv = false
+	local hasEnvEscape = false
+	for _, k in constants do
+		if k == "getfenv" or k == "setfenv" then
+			usesFenv = true
+			hasEnvEscape = true
+		elseif k == "_G" then
+			hasEnvEscape = true
+		end
+	end
+
+	local writtenGlobals: { [any]: boolean } = {}
+	for _, proto in module.protos do
+		for _, insn in proto.code do
+			if insn.op == "setglobal" and insn.aux ~= nil then
+				writtenGlobals[constants[insn.aux]] = true
+			end
+		end
+	end
+
+	module.usesFenv = usesFenv
+	module.hasEnvEscape = hasEnvEscape
+
+	local upvalBuiltins: { [number]: { [number]: number } } = {}
+	if not hasEnvEscape then
+		local mutatedUv: { [number]: { [number]: boolean } } = {}
+		local mutatedReg: { [number]: { [number]: boolean } } = {}
+		for pid, proto in module.protos do
+			for _, insn in proto.code do
+				if insn.op == "setupval" and insn.b ~= nil then
+					local m = mutatedUv[pid]
+					if m == nil then
+						m = {}
+						mutatedUv[pid] = m
+					end
+					m[insn.b] = true
+				end
+			end
+		end
+		for _pass = 1, 4 do
+			local changed = false
+			for pid, proto in module.protos do
+				for _, insn in proto.code do
+					if insn.op == "closure" and insn.c ~= nil then
+						local cid = insn.c + 1
+						local cm = mutatedUv[cid]
+						if cm ~= nil then
+							local child = module.protos[cid]
+							for ui, _ in cm do
+								local desc = child.upvals[ui + 1]
+								if desc ~= nil then
+									if desc.kind == "local" then
+										local rm = mutatedReg[pid]
+										if rm == nil then
+											rm = {}
+											mutatedReg[pid] = rm
+										end
+										if not rm[desc.index] then
+											rm[desc.index] = true
+											changed = true
+										end
+									else
+										local pm = mutatedUv[pid]
+										if pm == nil then
+											pm = {}
+											mutatedUv[pid] = pm
+										end
+										if not pm[desc.index] then
+											pm[desc.index] = true
+											changed = true
+										end
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+			if not changed then break end
+		end
+
+		for _pass = 1, 3 do
+			local changed = false
+			for pid, proto in module.protos do
+				local writes: { [number]: number } = {}
+				for r = 0, proto.numparams - 1 do
+					writes[r] = 2
+				end
+				local candidate: { [number]: number } = {}
+				local myUv = upvalBuiltins[pid]
+				local myMutReg = mutatedReg[pid]
+				local myMutUv = mutatedUv[pid]
+				for _, insn in proto.code do
+					local op = insn.op
+					local a = insn.a
+					if a == nil then continue end
+					if op == "getimport" then
+						writes[a] = (writes[a] or 0) + 1
+						local root = constants[insn.b :: number]
+						local field = constants[insn.aux :: number]
+						if type(root) == "string" and not writtenGlobals[root] then
+							local bid = lookupBuiltinId(root, field)
+							if bid ~= nil then candidate[a] = bid end
+						end
+					elseif op == "getglobal" then
+						writes[a] = (writes[a] or 0) + 1
+						local gname = constants[insn.aux :: number]
+						if type(gname) == "string" and not writtenGlobals[gname] then
+							local bid = lookupBuiltinId("", gname)
+							if bid ~= nil then candidate[a] = bid end
+						end
+					elseif op == "getupval" and myUv ~= nil then
+						local ui = insn.b :: number
+						writes[a] = (writes[a] or 0) + 1
+						if myUv[ui] ~= nil and (myMutUv == nil or not myMutUv[ui]) then
+							candidate[a] = myUv[ui]
+						end
+					elseif not NO_WRITE_A[op] and not BRANCH_SET[op] and not TERMINATOR_SET[op] then
+						writes[a] = (writes[a] or 0) + 2
+						if op == "move2" or op == "loadv2" or op == "getupval_move" then
+							local c = insn.c :: number
+							writes[c] = (writes[c] or 0) + 2
+						elseif op == "move3" or op == "getupval_move2" or op == "getupval_move_load" then
+							writes[a + 1] = (writes[a + 1] or 0) + 2
+							writes[a + 2] = (writes[a + 2] or 0) + 2
+						elseif op == "self" or op == "gettablek_pair" or op == "subk_move" then
+							writes[a + 1] = (writes[a + 1] or 0) + 2
+						elseif op == "call" or op == "callinternal" or op == "callself"
+							or op == "callnative0" or op == "callnative1" or op == "callnative2" or op == "callnative3" then
+							local c = insn.c or 1
+							local hi = if c == 0 then proto.maxstack else a + c - 2
+							for r = a + 1, hi do
+								writes[r] = (writes[r] or 0) + 2
+							end
+						elseif op == "newvararg" then
+							local b = insn.b or 0
+							local hi = if b == 0 then proto.maxstack else a + b - 2
+							for r = a + 1, hi do
+								writes[r] = (writes[r] or 0) + 2
+							end
+						elseif op == "forprep1" or op == "forloop1" then
+							writes[a + 1] = (writes[a + 1] or 0) + 2
+							writes[a + 2] = (writes[a + 2] or 0) + 2
+						elseif op == "forprep" or op == "forloop" then
+							writes[a + 1] = (writes[a + 1] or 0) + 2
+							writes[a + 2] = (writes[a + 2] or 0) + 2
+							writes[a + 3] = (writes[a + 3] or 0) + 2
+						elseif op == "forgprep" or op == "forgloop" or op == "forgloop1" or op == "forgloop2" then
+							for r = a + 1, proto.maxstack do
+								writes[r] = (writes[r] or 0) + 2
+							end
+						end
+					end
+				end
+				local resolved: { [number]: number } = {}
+				for r, bid in candidate do
+					if writes[r] == 1 and (myMutReg == nil or not myMutReg[r]) then
+						resolved[r] = bid
+					end
+				end
+				for _, insn in proto.code do
+					if insn.op == "closure" and insn.c ~= nil then
+						local cid = insn.c + 1
+						local child = module.protos[cid]
+						local childMutUv = mutatedUv[cid]
+						for u, desc in child.upvals do
+							local ui = u - 1
+							if childMutUv ~= nil and childMutUv[ui] then continue end
+							local bid: number? = nil
+							if desc.kind == "local" then
+								bid = resolved[desc.index]
+							elseif desc.kind == "upval" and myUv ~= nil and (myMutUv == nil or not myMutUv[desc.index]) then
+								bid = myUv[desc.index]
+							end
+							if bid ~= nil then
+								local cu = upvalBuiltins[cid]
+								if cu == nil then
+									cu = {}
+									upvalBuiltins[cid] = cu
+								end
+								if cu[ui] ~= bid then
+									cu[ui] = bid
+									changed = true
+								end
+							end
+						end
+					end
+				end
+			end
+			if not changed then break end
+		end
+	end
+
+	local usedRoots: { [string]: boolean } = {}
+	for pid, proto in module.protos do
+		local c1 = if not hasEnvEscape
+			then fuseProtoFastcalls(module, proto, upvalBuiltins[pid], writtenGlobals, usedRoots, cpool)
+			else false
+		local c2 = fuseProtoWholeLoops(module, proto, cpool)
+		if c1 or c2 then
+			local code = proto.code
+			local oldToNew: { [number]: number } = {}
+			local out: { Insn } = {}
+			for i = 1, #code do
+				if code[i].op ~= "nop" then
+					out[#out + 1] = code[i]
+					oldToNew[i] = #out
+				end
+			end
+			local nextLive = #out + 1
+			for i = #code, 1, -1 do
+				if oldToNew[i] ~= nil then
+					nextLive = oldToNew[i]
+				else
+					oldToNew[i] = nextLive
+				end
+			end
+			oldToNew[#code + 1] = #out + 1
+			for _, insn in out do
+				if insn.target ~= nil then
+					insn.target = oldToNew[insn.target]
+				end
+			end
+			proto.code = out
+		end
+	end
+
+	local rootList: { string } = {}
+	for r in usedRoots do
+		rootList[#rootList + 1] = r
+	end
+	table_sort(rootList)
+	module.usedStdlibRoots = rootList
 end
 
 return FuseISA

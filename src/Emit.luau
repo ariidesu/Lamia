@@ -4,6 +4,30 @@
 local Vm = require("./Vm")
 local Constants = require("./Constants")
 
+local tonumber = tonumber
+local bit32_band = bit32.band
+local bit32_extract = bit32.extract
+local bit32_rshift = bit32.rshift
+local math_abs = math.abs
+local math_huge = math.huge
+local math_max = math.max
+local math_min = math.min
+local string_byte = string.byte
+local string_char = string.char
+local string_find = string.find
+local string_format = string.format
+local string_gmatch = string.gmatch
+local string_gsub = string.gsub
+local string_match = string.match
+local string_rep = string.rep
+local string_sub = string.sub
+local table_clear = table.clear
+local table_concat = table.concat
+local table_insert = table.insert
+local table_remove = table.remove
+local table_sort = table.sort
+local table_unpack = table.unpack
+
 local OP_NAME = Constants.OP_NAME
 
 export type ProtoMeta = {
@@ -31,16 +55,16 @@ local function literal(value: Vm.Constant): string
 	elseif kind == "number" then
 		local num = value :: number
 		if num ~= num then return "(0/0)" end
-		if num == math.huge then return "(1/0)" end
-		if num == -math.huge then return "(-1/0)" end
+		if num == math_huge then return "(1/0)" end
+		if num == -math_huge then return "(-1/0)" end
 		if num == 0 and 1 / num < 0 then return "(-0)" end
-		local text = if num % 1 == 0 and math.abs(num) < 2 ^ 53
-			then string.format("%d", num)
-			else string.format("%.17g", num)
+		local text = if num % 1 == 0 and math_abs(num) < 2 ^ 53
+			then string_format("%d", num)
+			else string_format("%.17g", num)
 		return if num < 0 then `({text})` else text
 	elseif kind == "string" then
-		local quoted = string.gsub(string.format("%q", value :: string), "\\\n", "\\n")
-		return (string.gsub(quoted, "\1", "\\001"))
+		local quoted = string_gsub(string_format("%q", value :: string), "\\\n", "\\n")
+		return (string_gsub(quoted, "\1", "\\001"))
 	end
 	error(`Lamia emit: unsupported constant of type {kind}`)
 end
@@ -83,12 +107,12 @@ for _, word in {
 local INTERNAL_NAMES: { [string]: boolean } = { MT = true, S = true, O = true, T = true, I = true, L = true }
 
 local function isIdentifier(name: Vm.Constant): boolean
-	return type(name) == "string" and string.match(name, "^[%a_][%w_]*$") ~= nil and not KEYWORDS[name]
+	return type(name) == "string" and string_match(name, "^[%a_][%w_]*$") ~= nil and not KEYWORDS[name]
 end
 local function isInternal(name: string): boolean
-	return INTERNAL_NAMES[name] == true or string.match(name, "^[RCA]%d+_%d+$") ~= nil
-		or string.match(name, "^RS%d+$") ~= nil or string.match(name, "^[BFKV]%d+$") ~= nil
-		or string.sub(name, 1, 2) == "L_"
+	return INTERNAL_NAMES[name] == true or string_match(name, "^[RCA]%d+_%d+$") ~= nil
+		or string_match(name, "^RS%d+$") ~= nil or string_match(name, "^[BFKV]%d+$") ~= nil
+		or string_sub(name, 1, 2) == "L_"
 end
 local GLOBAL_MARK = "\1"
 local globalNames: { [string]: boolean } = {}
@@ -110,7 +134,7 @@ local function renameInternals(code: string): string
 	local prefix = "_"
 	local function used(candidate: string): boolean
 		for name in globalNames do
-			if string.sub(name, 1, #candidate) == candidate then return true end
+			if string_sub(name, 1, #candidate) == candidate then return true end
 		end
 		return false
 	end
@@ -118,23 +142,23 @@ local function renameInternals(code: string): string
 	local out = {}
 	local i, n = 1, #code
 	while i <= n do
-		local ch = string.sub(code, i, i)
+		local ch = string_sub(code, i, i)
 		if ch == '"' or ch == "`" then
 			local j = i + 1
 			while j <= n do
-				local c = string.sub(code, j, j)
+				local c = string_sub(code, j, j)
 				if c == "\\" then j += 2 elseif c == ch then break else j += 1 end
 			end
-			out[#out + 1] = string.sub(code, i, j)
+			out[#out + 1] = string_sub(code, i, j)
 			i = j + 1
 		elseif ch == GLOBAL_MARK then
-			local first, last = string.find(code, "^[%a_][%w_]*", i + 1)
-			out[#out + 1] = string.sub(code, first :: number, last :: number)
+			local first, last = string_find(code, "^[%a_][%w_]*", i + 1)
+			out[#out + 1] = string_sub(code, first :: number, last :: number)
 			i = (last :: number) + 1
-		elseif string.match(ch, "[%a_]") then
-			local first, last = string.find(code, "^[%a_][%w_]*", i)
-			local word = string.sub(code, first :: number, last :: number)
-			local before = if i > 1 then string.sub(code, i - 1, i - 1) else ""
+		elseif string_match(ch, "[%a_]") then
+			local first, last = string_find(code, "^[%a_][%w_]*", i)
+			local word = string_sub(code, first :: number, last :: number)
+			local before = if i > 1 then string_sub(code, i - 1, i - 1) else ""
 			out[#out + 1] = if isInternal(word) and before ~= "." and before ~= ":" then prefix .. word else word
 			i = (last :: number) + 1
 		else
@@ -142,14 +166,14 @@ local function renameInternals(code: string): string
 			i += 1
 		end
 	end
-	return table.concat(out)
+	return table_concat(out)
 end
 local function tableLiteral(value: { [string]: Vm.ScalarConstant }): string
 	local fields: { string } = {}
 	for key, field in value do
 		fields[#fields + 1] = if isIdentifier(key) then `{key} = {literal(field)}` else `[{literal(key)}] = {literal(field)}`
 	end
-	table.sort(fields)
+	table_sort(fields)
 	return if #fields == 0 then "{}" else `\{ {table.concat(fields, ", ")} \}`
 end
 local function fieldExpr(object: string, key: Vm.Constant): string
@@ -203,6 +227,10 @@ local A_READ_OPS: { [string]: boolean } = {
 	jumpif = true, jumpifnot = true, muladdnumk = true,
 	gettable_settable = true, add_settablek = true, gettable_jlt = true, gettable_jeqk = true,
 	add_gettable2 = true, mulsub_settable = true, mul_settable = true, sub_settable = true,
+	fastcall_void2 = true, fastcall_void3 = true,
+	for_sum_table = true, for_fill_const = true, for_fill_reg = true, for_copy_table = true,
+	for_vec_dot = true, for_mulsub_settable = true, for_mul_settable = true,
+	for_sub_settable = true, for_matmul_dot = true,
 }
 local NON_WRITING: { [string]: boolean } = {
 	nop = true, setglobal = true, setglobalx = true, setupval = true, settable = true,
@@ -210,6 +238,9 @@ local NON_WRITING: { [string]: boolean } = {
 	jump = true, jumpif = true, jumpifnot = true, ["return"] = true, tailcall = true, tailself = true, closeupvals = true,
 	gettable_settable = true, add_settablek = true, gettable_jlt = true, gettable_jeqk = true,
 	mulsub_settable = true, mul_settable = true, sub_settable = true,
+	fastcall_void2 = true, fastcall_void3 = true,
+	for_fill_const = true, for_fill_reg = true, for_copy_table = true,
+	for_mulsub_settable = true, for_mul_settable = true, for_sub_settable = true,
 }
 for name in BRANCH_OPS do NON_WRITING[name] = true end
 for name in BRANCH_K_OPS do NON_WRITING[name] = true end
@@ -241,6 +272,9 @@ for _, name in {
 	"mulsub_settable", "move3", "subk_move", "subk_callself1",
 	"muladdk", "mulk_addk", "add3", "mul3", "addk_jump",
 	"mul_settable", "sub_settable", "gettablek_pair",
+	"fastcall1", "fastcall2", "fastcall2k", "fastcall3", "fastcall_void2",
+	"for_sum_table", "for_fill_const", "for_fill_reg", "for_copy_table",
+	"for_vec_dot", "for_mulsub_settable", "for_mul_settable", "for_sub_settable", "for_matmul_dot",
 } do B_REGISTER[name] = true end
 for _, name in {
 	"gettable", "settable", "concat",
@@ -257,12 +291,16 @@ for _, name in {
 	"add_gettable2", "mul_gettablek2", "sub_gettablek2", "add_gettablek2",
 	"mulsub_settable", "getupval_move2", "getupval_move_load", "move3", "subk_move",
 	"add3", "mul3", "mul_settable", "sub_settable",
+	"fastcall2",
+	"for_sum_table", "for_fill_reg", "for_copy_table",
+	"for_vec_dot", "for_mulsub_settable", "for_mul_settable", "for_sub_settable",
 } do C_REGISTER[name] = true end
 for _, name in {
 	"muladd", "mulsub", "gettable2", "gettable_settable",
 	"getupval_move", "getupval_move2", "add_gettable", "mul_gettable", "add_gettable2",
 	"mulsub_settable", "move2", "move3", "add3", "mul3",
 	"mul_settable", "sub_settable",
+	"for_vec_dot", "for_mulsub_settable",
 } do AUX_REGISTER[name] = true end
 local RANGE_FROM_A: { [string]: boolean } = {
 	call = true, callinternal = true, callself = true, callnative0 = true, callnative1 = true, callnative2 = true,
@@ -395,9 +433,9 @@ end
 
 local function typeCompatible(declared: string, kind: string): boolean
 	if declared == kind then return true end
-	if string.sub(declared, 1, 1) == "{" then return kind == "table" end
-	if string.sub(declared, -1) == "?" then
-		return kind == "nil" or typeCompatible(string.sub(declared, 1, -2), kind)
+	if string_sub(declared, 1, 1) == "{" then return kind == "table" end
+	if string_sub(declared, -1) == "?" then
+		return kind == "nil" or typeCompatible(string_sub(declared, 1, -2), kind)
 	end
 	return false
 end
@@ -425,7 +463,7 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 					if not captured[desc.index] then
 						captured[desc.index] = true
 						firstCapturePc[desc.index] = pc
-						table.insert(capturedList, desc.index)
+						table_insert(capturedList, desc.index)
 					end
 					if cm[i] then
 						upvalMutated[desc.index] = true
@@ -434,7 +472,7 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 			end
 		end
 	end
-	table.sort(capturedList)
+	table_sort(capturedList)
 	-- Box a captured register only if a write to it is reachable after a closeupvals at or below it.
 	local closePcs: { number } = {}
 	for pc = 1, count do
@@ -472,6 +510,10 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 			elseif name == "move3" or name == "getupval_move2" or name == "getupval_move_load"
 				or name == "subk_move" or name == "gettablek_pair" or name == "subk_callself1" then
 				return r == a + 1 or (name ~= "subk_callself1" and r == a + 2)
+			elseif name == "fastcall3" then
+				return r >= a and r < a + insAux[pc]
+			elseif name == "for_sum_table" or name == "for_vec_dot" or name == "for_matmul_dot" then
+				return r == insB[pc]
 			end
 			return false
 		end
@@ -532,7 +574,7 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 	local function regs(first: number, last: number): string
 		local parts = {}
 		for i = first, last do parts[#parts + 1] = reg(i) end
-		return table.concat(parts, ", ")
+		return table_concat(parts, ", ")
 	end
 
 	local leader: { [number]: boolean } = { [1] = true }
@@ -602,6 +644,21 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 		if AUX_REGISTER[name] and insAux[pc] == r then return true end
 		if extraWrite1(name, pc) == r or extraWrite2(name, pc) == r then return true end
 		if name == "getimport_call2" and (r == insA[pc] + 1 or r == insA[pc] + 2) then return true end
+		if name == "fastcall3" and ((r >= insA[pc] and r < insA[pc] + insAux[pc]) or (r >= insB[pc] and r <= insB[pc] + 2)) then return true end
+		if name == "fastcall_void3" and (r >= insA[pc] and r <= insA[pc] + 2) then return true end
+		if string_sub(name, 1, 4) == "for_" then
+			local a = insA[pc]
+			if r >= a and r <= a + 2 then return true end
+			if name == "for_matmul_dot" then
+				local x = insAux[pc]
+				if r == bit32_band(x, 255) + 1 or r == bit32_extract(x, 8, 8) + 1
+					or r == bit32_extract(x, 16, 8) + 1 or r == bit32_extract(x, 24, 8) + 1 then
+					return true
+				end
+			elseif name == "for_mul_settable" or name == "for_sub_settable" then
+				if r == bit32_band(insAux[pc], 255) + 1 then return true end
+			end
+		end
 		if RANGE_FROM_A[name] and r >= insA[pc] then return true end
 		if name == "concat" and r >= insB[pc] and r <= insC[pc] then return true end
 		if name == "setlist" and r >= insB[pc] then return true end
@@ -645,7 +702,7 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 			return r >= firstRead and r <= a + b - 1
 		end
 		if name == "callnative0" or name == "callnative1" or name == "callnative2" or name == "callnative3" then
-			local n = tonumber(string.sub(name, 11)) :: number
+			local n = tonumber(string_sub(name, 11)) :: number
 			return r >= insA[pc] and r <= insA[pc] + n
 		end
 		if name == "return" then
@@ -667,6 +724,22 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 		if name == "forprep1" or name == "forloop1" then return r == insA[pc] or r == insA[pc] + 1 end
 		if name == "forprep" or name == "forloop" or name == "forgprep" or name == "forgloop" or name == "forgloop1" or name == "forgloop2" then
 			return r >= insA[pc] and r <= insA[pc] + 2
+		end
+		if name == "fastcall3" then return r >= insB[pc] and r <= insB[pc] + 2 end
+		if name == "fastcall_void3" then return r >= insA[pc] and r <= insA[pc] + 2 end
+		if string_sub(name, 1, 4) == "for_" then
+			local a = insA[pc]
+			if r == a or r == a + 1 or r == a + 2 then return true end
+			if name == "for_matmul_dot" then
+				local x = insAux[pc]
+				if r == bit32_band(x, 255) + 1 or r == bit32_extract(x, 8, 8) + 1
+					or r == bit32_extract(x, 16, 8) + 1 or r == bit32_extract(x, 24, 8) + 1 then
+					return true
+				end
+			elseif name == "for_mul_settable" or name == "for_sub_settable" then
+				if r == bit32_band(insAux[pc], 255) + 1 then return true end
+			end
+			return false
 		end
 		if name == "closeupvals" then return r >= insA[pc] end
 		return false
@@ -705,6 +778,13 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 				lastWritten = a + 4
 			elseif name == "forgloop" then
 				lastWritten = a + 2 + insAux[pc]
+			elseif name == "fastcall3" then
+				lastWritten = a + insAux[pc] - 1
+			elseif name == "for_sum_table" or name == "for_vec_dot" or name == "for_matmul_dot" then
+				local acc = insB[pc]
+				writes[acc] = (writes[acc] or 0) + 1
+				writer[acc] = pc
+				lastWritten = a - 1
 			elseif RANGE_FROM_A[name] then
 				lastWritten = maxstack
 			end
@@ -838,7 +918,7 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 			if op == "forprep1" or op == "forprep" then
 				local a = insA[pc]
 				local lastBound = if op == "forprep1" then a + 1 else a + 2
-				for prev = pc - 1, math.max(1, pc - 4), -1 do
+				for prev = pc - 1, math_max(1, pc - 4), -1 do
 					local pop = OP_NAME[ops[prev]]
 					if JUMPS[pop] or TERMINATORS[pop] then break end
 					local pa = insA[prev]
@@ -1005,12 +1085,14 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 		end
 		if name == "forprep1" then return r == a or r == a + 1 end
 		if name == "forprep" or name == "forgprep" then return r >= a and r <= a + 2 end
+		if name == "fastcall3" then return r >= a and r < a + insAux[pc] end
+		if name == "for_sum_table" or name == "for_vec_dot" or name == "for_matmul_dot" then return false end
 		if RANGE_FROM_A[name] then return false end
 		return r == a
 	end
 	local function readsForLiveness(pc: number, r: number): boolean
 		local name = OP_NAME[ops[pc]]
-		if JUMPS[name] and string.sub(name, 1, 3) == "for" then
+		if JUMPS[name] and string_sub(name, 1, 3) == "for" then
 			local a = insA[pc]
 			if r >= a and r <= a + 3 then return true end
 		end
@@ -1161,8 +1243,8 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 						local w = insA[later]
 						local clash = w == a or w == source or (name == "self" and w == a + 1)
 						local function readsReg(r: number): boolean
-							return (string.find(reads, "b", 1, true) ~= nil and insB[later] == r)
-								or (string.find(reads, "c", 1, true) ~= nil and insC[later] == r)
+							return (string_find(reads, "b", 1, true) ~= nil and insB[later] == r)
+								or (string_find(reads, "c", 1, true) ~= nil and insC[later] == r)
 						end
 						if clash or readsReg(a) or (name == "self" and readsReg(a + 1)) then break end
 					end
@@ -1183,7 +1265,7 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 				local okSrc = insC[pc] ~= a and (name == "getupval_move_load" or insAux[pc] ~= a)
 				if okSrc then
 					local isImm = upvalImm[insB[pc]] == true
-					local scanLimit = if isImm then last else math.min(pc + 1, last)
+					local scanLimit = if isImm then last else math_min(pc + 1, last)
 					for later = pc + 1, scanLimit do
 						local laterName = OP_NAME[ops[later]]
 						if FOLDABLE_CALL[laterName] and insA[later] == a then
@@ -1305,7 +1387,7 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 					if methodOf[usePc] then firstArg = a + 2 end
 					if b ~= 0 and r >= firstArg and r <= a + b - 1 then n += 1 end
 				elseif uName == "callnative0" or uName == "callnative1" or uName == "callnative2" or uName == "callnative3" then
-					local arity = tonumber(string.sub(uName, 11)) :: number
+					local arity = tonumber(string_sub(uName, 11)) :: number
 					local a = insA[usePc]
 					local firstArg = if calleeOf[usePc] then a + 1 else a
 					if r >= firstArg and r <= a + arity then n += 1 end
@@ -1450,7 +1532,7 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 				if hasImpure[pc] then isPure = false end
 				local usePc: number? = nil
 				local safe = true
-				local scanEnd = if isPure or name == "getupval" then last else math.min(pc + 1, last)
+				local scanEnd = if isPure or name == "getupval" then last else math_min(pc + 1, last)
 				for later = pc + 1, scanEnd do
 					if readsRegExact(later, a) then
 						usePc = later
@@ -1492,7 +1574,7 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 			if m == nil then return regs(rFirst, rLast) end
 			local parts = {}
 			for i = rFirst, rLast do parts[#parts + 1] = m[i] or reg(i) end
-			return table.concat(parts, ", ")
+			return table_concat(parts, ", ")
 		end
 		local function argsAt(pc: number, a: number, b: number): string
 			return if b == 0 then open(a + 1) else regsAt(pc, a + 1, a + b - 1)
@@ -1775,7 +1857,7 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 			elseif name == "callself" then
 				results(a, c, `{selfName}({argsAt(pc, a, b)})`, pc)
 			elseif name == "callnative0" or name == "callnative1" or name == "callnative2" or name == "callnative3" then
-				local n = tonumber(string.sub(name, 11)) :: number
+				local n = tonumber(string_sub(name, 11)) :: number
 				results(a, c, `{calleeOf[pc] or ra}({regsAt(pc, a + 1, a + n)})`, pc)
 			elseif name == "tailcall" then
 				local method = methodOf[pc]
@@ -1839,7 +1921,7 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 				local childSelf = fresh("F")
 				local literalLines: { string } = {}
 				emitFunction(module, c, childUpvals, childUpvalImm, childUpvalType, childUpvalRet, mutatedUpvals, childSelf, literalLines, emitMeta)
-				local literalText = table.concat(literalLines, "\n")
+				local literalText = table_concat(literalLines, "\n")
 				local meta = emitMeta
 				local metaProtos = if meta ~= nil then meta.protos else nil
 				local childMeta = if metaProtos ~= nil then metaProtos[c] else nil
@@ -1847,22 +1929,22 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 				local nativeAttr = if childMeta ~= nil and childMeta.isNative and not isNativeMod
 					then "@native\n"
 					else ""
-				local usesSelf = string.find(literalText, `%f[%w_]{childSelf}%f[^%w_]`) ~= nil
+				local usesSelf = string_find(literalText, `%f[%w_]{childSelf}%f[^%w_]`) ~= nil
 				if #text == 1 and not usesSelf and nativeAttr == "" then
 					lines[#lines + 1] = `{ra} = {literalText}`
 				else
-					local wrapped = { table.unpack(text) }
-					wrapped[#wrapped + 1] = nativeAttr .. "local " .. string.gsub(literalText, "^function", "function " .. childSelf, 1)
+					local wrapped = { table_unpack(text) }
+					wrapped[#wrapped + 1] = nativeAttr .. "local " .. string_gsub(literalText, "^function", "function " .. childSelf, 1)
 					wrapped[#wrapped + 1] = `{ra} = {childSelf}`
 					wrapped[#wrapped + 1] = "end"
-					lines[#lines + 1] = table.concat(wrapped, "\n")
+					lines[#lines + 1] = table_concat(wrapped, "\n")
 				end
 				if (localFunction[a] or shadowFunction[a] == pc) and block == 1 then
 					local direct = {}
 					for i = 2, #text do direct[#direct + 1] = text[i] end
-					local renamed = string.gsub(literalText, `%f[%w_]{childSelf}%f[^%w_]`, `R{p}_{a}`)
-					direct[#direct + 1] = nativeAttr .. "local " .. string.gsub(renamed, "^function", `function R{p}_{a}`, 1)
-					unwrappedClosures[#lines] = table.concat(direct, "\n")
+					local renamed = string_gsub(literalText, `%f[%w_]{childSelf}%f[^%w_]`, `R{p}_{a}`)
+					direct[#direct + 1] = nativeAttr .. "local " .. string_gsub(renamed, "^function", `function R{p}_{a}`, 1)
+					unwrappedClosures[#lines] = table_concat(direct, "\n")
 				end
 			elseif name == "closeupvals" then
 				for _, i in boxedList do
@@ -1908,6 +1990,68 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 				for i = 1, nvars do assigns[#assigns + 1] = `{reg(a + 2 + i)} = V{i}` end
 				cond(pc, "V1 ~= nil", true, { `local {table.concat(names, ", ")} = {ra}({reg(a + 1)}, {reg(a + 2)})` }, assigns,
 					{ kind = "gen", a = a, nvars = nvars })
+			elseif name == "fastcall1" then
+				local root = Constants.BUILTIN_ROOT[c]
+				local field = Constants.BUILTIN_FIELD[c]
+				local callee = if root == "" then globalExpr(field) else fieldExpr(globalExpr(root), field)
+				lines[#lines + 1] = `{ra} = {callee}({reg(b)})`
+			elseif name == "fastcall2" then
+				local root = Constants.BUILTIN_ROOT[aux]
+				local field = Constants.BUILTIN_FIELD[aux]
+				local callee = if root == "" then globalExpr(field) else fieldExpr(globalExpr(root), field)
+				lines[#lines + 1] = `{ra} = {callee}({reg(b)}, {reg(c)})`
+			elseif name == "fastcall2k" then
+				local root = Constants.BUILTIN_ROOT[aux]
+				local field = Constants.BUILTIN_FIELD[aux]
+				local callee = if root == "" then globalExpr(field) else fieldExpr(globalExpr(root), field)
+				lines[#lines + 1] = `{ra} = {callee}({reg(b)}, {k(c)})`
+			elseif name == "fastcall3" then
+				local root = Constants.BUILTIN_ROOT[c]
+				local field = Constants.BUILTIN_FIELD[c]
+				local callee = if root == "" then globalExpr(field) else fieldExpr(globalExpr(root), field)
+				if aux == 4 then
+					lines[#lines + 1] = `{regs(a, a + 3)} = {callee}({reg(b)}, {reg(b + 1)}, {reg(b + 2)})`
+				else
+					lines[#lines + 1] = `{ra} = {callee}({reg(b)}, {reg(b + 1)}, {reg(b + 2)})`
+				end
+			elseif name == "fastcall_void2" then
+				local root = Constants.BUILTIN_ROOT[c]
+				local field = Constants.BUILTIN_FIELD[c]
+				local callee = if root == "" then globalExpr(field) else fieldExpr(globalExpr(root), field)
+				lines[#lines + 1] = `{callee}({ra}, {reg(b)})`
+			elseif name == "fastcall_void3" then
+				local root = Constants.BUILTIN_ROOT[b]
+				local field = Constants.BUILTIN_FIELD[b]
+				local callee = if root == "" then globalExpr(field) else fieldExpr(globalExpr(root), field)
+				lines[#lines + 1] = `{callee}({ra}, {reg(a + 1)}, {reg(a + 2)})`
+			elseif name == "for_sum_table" then
+				local step = if aux == 2 then `, {reg(a + 2)}` else ""
+				lines[#lines + 1] = `for I = {ra}, {reg(a + 1)}{step} do {reg(b)} = {reg(b)} + {reg(c)}[I] end`
+			elseif name == "for_fill_const" then
+				local step = if aux == 2 then `, {reg(a + 2)}` else ""
+				lines[#lines + 1] = `for I = {ra}, {reg(a + 1)}{step} do {reg(b)}[I] = {k(c)} end`
+			elseif name == "for_fill_reg" then
+				local step = if aux == 2 then `, {reg(a + 2)}` else ""
+				lines[#lines + 1] = `for I = {ra}, {reg(a + 1)}{step} do {reg(b)}[I] = {reg(c)} end`
+			elseif name == "for_copy_table" then
+				local step = if aux == 2 then `, {reg(a + 2)}` else ""
+				lines[#lines + 1] = `for I = {ra}, {reg(a + 1)}{step} do {reg(b)}[I] = {reg(c)}[I] end`
+			elseif name == "for_vec_dot" then
+				lines[#lines + 1] = `for I = {ra}, {reg(a + 1)} do {reg(b)} = {reg(b)} + {reg(c)}[I] * {reg(aux)}[I] end`
+			elseif name == "for_mulsub_settable" then
+				lines[#lines + 1] = `for I = {ra}, {reg(a + 1)} do {reg(b)}[I] = {reg(b)}[I] - {reg(c)} * {reg(aux)}[I] end`
+			elseif name == "for_mul_settable" or name == "for_sub_settable" then
+				local v2 = bit32_band(aux, 255) + 1
+				local stepKind = bit32_rshift(aux, 8)
+				local step = if stepKind == 2 then `, {reg(a + 2)}` else ""
+				local opSym = if name == "for_mul_settable" then "*" else "-"
+				lines[#lines + 1] = `for I = {ra}, {reg(a + 1)}{step} do {reg(b)}[I] = {reg(c)} {opSym} {reg(v2)} end`
+			elseif name == "for_matmul_dot" then
+				local matA = bit32_band(aux, 255) + 1
+				local idxI = bit32_extract(aux, 8, 8) + 1
+				local matB = bit32_extract(aux, 16, 8) + 1
+				local idxJ = bit32_extract(aux, 24, 8) + 1
+				lines[#lines + 1] = `for I = {ra}, {reg(a + 1)} do {reg(b)} = {reg(b)} + {reg(matA)}[{reg(idxI)}][I] * {reg(matB)}[I][{reg(idxJ)}] end`
 			else
 				error(`Lamia emit: unsupported opcode {name}`)
 			end
@@ -1983,7 +2127,7 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 		local lines = blockLines[block]
 		if #lines > 2 then return false end
 		for _, line in lines do
-			if string.find(line, "function", 1, true) then return false end
+			if string_find(line, "function", 1, true) then return false end
 		end
 		return true
 	end
@@ -2228,8 +2372,8 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 	end
 	local needsDispatch = #stateBlocks > 1
 	if needsDispatch then
-		table.clear(localFunction)
-		table.clear(localImport)
+		table_clear(localFunction)
+		table_clear(localImport)
 	else
 		for index, text in unwrappedClosures do blockLines[1][index] = text end
 		for index, text in unwrappedImports do blockLines[1][index] = text end
@@ -2271,10 +2415,10 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 		local last = lines[#lines]
 		if last == nil then return nil end
 		local prefix = `{regs(a, a + 2)} = `
-		if string.sub(last, 1, #prefix) ~= prefix then return nil end
-		local call = string.sub(last, #prefix + 1)
-		if string.match(call, "^pairs%(.*%)$") or string.match(call, "^ipairs%(.*%)$") then
-			table.remove(lines)
+		if string_sub(last, 1, #prefix) ~= prefix then return nil end
+		local call = string_sub(last, #prefix + 1)
+		if string_match(call, "^pairs%(.*%)$") or string_match(call, "^ipairs%(.*%)$") then
+			table_remove(lines)
 			return call
 		end
 		return nil
@@ -2314,7 +2458,7 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 		forTest, forExit, joinTarget = loop.test, loop.after, nil
 		if loop.bodyStart ~= loop.test then
 			emitFrom(loop.bodyStart, indent .. "\t", true)
-			if string.match(body[#body], "^%s*continue$") then body[#body] = nil end
+			if string_match(body[#body], "^%s*continue$") then body[#body] = nil end
 		end
 		forTest, forExit, joinTarget = savedTest, savedExit, savedJoin
 		emit(indent, "end")
@@ -2333,7 +2477,7 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 			local savedTest, savedExit, savedJoin = forTest, forExit, joinTarget
 			forTest, forExit, joinTarget = block, wloop.after, nil
 			emitFrom(block, indent .. "\t", true)
-			if string.match(body[#body], "^%s*continue$") then body[#body] = nil end
+			if string_match(body[#body], "^%s*continue$") then body[#body] = nil end
 			forTest, forExit, joinTarget = savedTest, savedExit, savedJoin
 			inWhile[block] = nil
 			emit(indent, "end")
@@ -2423,7 +2567,7 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 		local looped = loopUsed
 		loopState = nil
 		if looped then
-			table.insert(body, mark + 1, indent .. "while true do")
+			table_insert(body, mark + 1, indent .. "while true do")
 			emit(indent, "end")
 		else
 			for i = #body, mark + 1, -1 do body[i] = nil end
@@ -2452,9 +2596,9 @@ local function emitFunction(module: Vm.Module, protoIndex: number, upvalExpr: { 
 		emitState(1, "")
 		if #body > 0 and body[#body] == "do return end" then body[#body] = nil end
 	end
-	local bodyText = table.concat(body, "\n")
+	local bodyText = table_concat(body, "\n")
 	local function used(name: string): boolean
-		return string.find(bodyText, `%f[%w_]{name}%f[^%w_]`) ~= nil
+		return string_find(bodyText, `%f[%w_]{name}%f[^%w_]`) ~= nil
 	end
 	if tableMode then
 		out[#out + 1] = `local RS{p} = L_create({maxstack})`
@@ -2486,27 +2630,27 @@ local CLOSERS: { [string]: boolean } = { ["end"] = true, ["until"] = true }
 local function formatLuau(code: string): string
 	local out: { string } = {}
 	local depth = 0
-	for line in string.gmatch(code .. "\n", "([^\n]*)\n") do
-		local text = string.match(line, "^%s*(.-)%s*$") :: string
+	for line in string_gmatch(code .. "\n", "([^\n]*)\n") do
+		local text = string_match(line, "^%s*(.-)%s*$") :: string
 		local words = {}
 		local lastSig: string? = nil
 		local expressionIfs = 0
 		local i, n = 1, #text
 		while i <= n do
-			local ch = string.sub(text, i, i)
+			local ch = string_sub(text, i, i)
 			if ch == '"' or ch == "'" or ch == "`" then
 				local j = i + 1
 				while j <= n do
-					local c = string.sub(text, j, j)
+					local c = string_sub(text, j, j)
 					if c == "\\" then j += 2 elseif c == ch then break else j += 1 end
 				end
 				i = j + 1
 				lastSig = "literal"
-			elseif ch == "-" and string.sub(text, i, i + 1) == "--" then
+			elseif ch == "-" and string_sub(text, i, i + 1) == "--" then
 				break
-			elseif string.match(ch, "[%a_]") then
-				local first, last = string.find(text, "^[%a_][%w_]*", i)
-				local word = string.sub(text, first :: number, last :: number)
+			elseif string_match(ch, "[%a_]") then
+				local first, last = string_find(text, "^[%a_][%w_]*", i)
+				local word = string_sub(text, first :: number, last :: number)
 				if word == "if" and not (lastSig == nil or lastSig == "do" or lastSig == "then" or lastSig == "else" or lastSig == ";") then
 					expressionIfs += 1
 				elseif word == "then" and expressionIfs > 0 then
@@ -2517,7 +2661,7 @@ local function formatLuau(code: string): string
 				lastSig = word
 				i = (last :: number) + 1
 			else
-				if not string.match(ch, "%s") then lastSig = ch end
+				if not string_match(ch, "%s") then lastSig = ch end
 				i += 1
 			end
 		end
@@ -2526,7 +2670,7 @@ local function formatLuau(code: string): string
 		if text == "" then
 			out[#out + 1] = ""
 		else
-			out[#out + 1] = string.rep("\t", math.max(0, if outdent then depth - 1 else depth)) .. text
+			out[#out + 1] = string_rep("\t", math_max(0, if outdent then depth - 1 else depth)) .. text
 		end
 		for _, word in words do
 			if OPENERS[word] then
@@ -2537,33 +2681,33 @@ local function formatLuau(code: string): string
 		end
 	end
 	if out[#out] == "" then out[#out] = nil end
-	return table.concat(out, "\n")
+	return table_concat(out, "\n")
 end
 
 function Emit.bytecode(bc: buffer, emitMeta: EmitMeta?): string
 	local module = Vm.deserialize(bc)
 	nameCounter = 0
-	table.clear(globalNames)
+	table_clear(globalNames)
 	collided = false
 	local out = {}
 	local main = fresh("F")
 	local mutatedUpvals = computeMutatedUpvals(module)
 	local literalLines = {}
 	emitFunction(module, module.mainId, {}, {}, {}, {}, mutatedUpvals, main, literalLines, emitMeta)
-	literalLines[1] = "local " .. string.gsub(literalLines[1], "^function", "function " .. main, 1)
-	out[#out + 1] = table.concat(literalLines, "\n")
+	literalLines[1] = "local " .. string_gsub(literalLines[1], "^function", "function " .. main, 1)
+	out[#out + 1] = table_concat(literalLines, "\n")
 	out[#out + 1] = `return {main}(...)`
-	local bodyCode = table.concat(out, "\n")
+	local bodyCode = table_concat(out, "\n")
 	local prelude: { string } = {}
 	if emitMeta ~= nil and emitMeta.nativeModule then
 		prelude[#prelude + 1] = "--!native"
 	end
 	prelude[#prelude + 1] = "-- Emitted by Lamia."
 	for _, part in PRELUDE_PARTS do
-		if string.find(bodyCode, `%f[%w_]{part[1]}%f[^%w_]`) then prelude[#prelude + 1] = part[2] end
+		if string_find(bodyCode, `%f[%w_]{part[1]}%f[^%w_]`) then prelude[#prelude + 1] = part[2] end
 	end
-	if string.find(bodyCode, "L_forgprep", 1, true) then prelude[#prelude + 1] = FORGPREP_HELPER end
-	local code = table.concat(prelude, "\n") .. "\n" .. bodyCode
+	if string_find(bodyCode, "L_forgprep", 1, true) then prelude[#prelude + 1] = FORGPREP_HELPER end
+	local code = table_concat(prelude, "\n") .. "\n" .. bodyCode
 	return formatLuau(if collided then renameInternals(code) else code)
 end
 
@@ -2571,19 +2715,19 @@ local function luauString(value: string): string
 	local parts: { string } = {}
 	parts[1] = '"'
 	for i = 1, #value do
-		local b = string.byte(value, i)
+		local b = string_byte(value, i)
 		if b == 34 then
 			parts[i + 1] = '\\"'
 		elseif b == 92 then
 			parts[i + 1] = "\\\\"
 		elseif b >= 32 and b <= 126 then
-			parts[i + 1] = string.char(b)
+			parts[i + 1] = string_char(b)
 		else
-			parts[i + 1] = string.format("\\%03d", b)
+			parts[i + 1] = string_format("\\%03d", b)
 		end
 	end
 	parts[#parts + 1] = '"'
-	return table.concat(parts)
+	return table_concat(parts)
 end
 
 Emit.literal = literal

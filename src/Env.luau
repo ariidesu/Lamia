@@ -1,6 +1,15 @@
 --!strict
 --!native
 
+local pcall = pcall
+local setmetatable = setmetatable
+local tonumber = tonumber
+local tostring = tostring
+local coroutine_create = coroutine.create
+local coroutine_running = coroutine.running
+local coroutine_wrap = coroutine.wrap
+local table_unpack = table.unpack
+
 local Env = {}
 
 -- Guest Luau environments and functions carry arbitrary dynamically-typed guest values.
@@ -43,7 +52,7 @@ function Env.new(
 		rawset = rawset,
 		rawequal = rawequal,
 		rawlen = rawlen,
-		unpack = table.unpack,
+		unpack = table_unpack,
 		newproxy = newproxy,
 
 		string = string,
@@ -66,25 +75,21 @@ function Env.new(
 			co[k] = v
 		end
 		co.create = function(f: GuestFn): thread
-			local t = coroutine.create(f)
+			local t = coroutine_create(f)
 			ourThreads[t] = true
 			return t
 		end
-		local function finishResume(ok: boolean, ...: any): ...any
-			if not ok then
-				error((...), 0)
-			end
-			return ...
-		end
 		co.wrap = function(f: GuestFn): GuestFn
-			local t = coroutine.create(f)
-			ourThreads[t] = true
-			return function(...: any): ...any
-				return finishResume(coroutine.resume(t, ...))
+			if type(f) ~= "function" then
+				return coroutine_wrap(f)
 			end
+			return coroutine_wrap(function(...: any): ...any
+				ourThreads[coroutine_running()] = true
+				return f(...)
+			end)
 		end
 		co.running = function(): thread?
-			local cur = coroutine.running()
+			local cur = coroutine_running()
 			if cur ~= nil and ourThreads[cur] then
 				return cur
 			end

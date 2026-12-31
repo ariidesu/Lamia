@@ -9,6 +9,9 @@ local ConstantPool = require("./ConstantPool")
 local FuseISA = require("./FuseISA")
 local SsaOpt = require("./SsaOpt")
 
+local math_min = math.min
+local table_insert = table.insert
+
 type Module = IR.Module
 type Proto = IR.Proto
 type Insn = IR.Insn
@@ -156,7 +159,7 @@ local function passGlobalChains(proto: Proto)
 			for k, reg in cache do
 				if reg == insn.a and k ~= key then
 					toClear = toClear or {}
-					table.insert(toClear, k)
+					table_insert(toClear, k)
 				end
 			end
 			if toClear then
@@ -178,7 +181,7 @@ local function passGlobalChains(proto: Proto)
 				for k, reg in cache do
 					if reg == defReg then
 						toClear = toClear or {}
-						table.insert(toClear, k)
+						table_insert(toClear, k)
 					end
 				end
 				if toClear then
@@ -218,7 +221,7 @@ local function passUpvalChains(proto: Proto)
 			for k, reg in cache do
 				if reg == insn.a and k ~= idx then
 					toClear = toClear or {}
-					table.insert(toClear, k)
+					table_insert(toClear, k)
 				end
 			end
 			if toClear then
@@ -241,7 +244,7 @@ local function passUpvalChains(proto: Proto)
 			for k, reg in cache do
 				if reg == defReg then
 					toClear = toClear or {}
-					table.insert(toClear, k)
+					table_insert(toClear, k)
 				end
 			end
 			if toClear then
@@ -455,7 +458,7 @@ local function passDeadCode(proto: Proto)
 			dropping = false
 		end
 		if not dropping then
-			table.insert(out, insn)
+			table_insert(out, insn)
 			local op = insn.op
 			if op == "return" or op == "tailcall" or op == "tailself" or op == "jump" then
 				dropping = true
@@ -507,7 +510,7 @@ local function passLoopUnrollOnce(proto: Proto): boolean
 					local v = A
 					if S > 0 then
 						while v <= B do
-							table.insert(values, v)
+							table_insert(values, v)
 							v += S
 							if #values > MAX_UNROLL then
 								okCount = false
@@ -516,7 +519,7 @@ local function passLoopUnrollOnce(proto: Proto): boolean
 						end
 					else
 						while v >= B do
-							table.insert(values, v)
+							table_insert(values, v)
 							v += S
 							if #values > MAX_UNROLL then
 								okCount = false
@@ -553,7 +556,7 @@ local function passLoopUnrollOnce(proto: Proto): boolean
 					local replacement: { Insn } = {}
 					for _, v in values do
 						local setvar: Insn = { op = "loadn", a = visible, c = v, line = prep.line }
-						table.insert(replacement, setvar)
+						table_insert(replacement, setvar)
 						local copyEnd: Insn = { op = "nop", line = prep.line }
 						local cloneMap: { [Insn]: Insn } = {}
 						local clones: { Insn } = {}
@@ -564,7 +567,7 @@ local function passLoopUnrollOnce(proto: Proto): boolean
 								aux = src.aux, note = src.note, line = src.line,
 							}
 							cloneMap[src] = c
-							table.insert(clones, c)
+							table_insert(clones, c)
 						end
 						for idx = bodyLo, bodyHi do
 							local src = code[idx]
@@ -576,18 +579,18 @@ local function passLoopUnrollOnce(proto: Proto): boolean
 							end
 						end
 						for _, c in clones do
-							table.insert(replacement, c)
+							table_insert(replacement, c)
 						end
-						table.insert(replacement, copyEnd)
+						table_insert(replacement, copyEnd)
 					end
 					local newcode: { Insn } = {}
 					for j = 1, i - setupCount - 1 do
-						table.insert(newcode, code[j])
+						table_insert(newcode, code[j])
 					end
 					local setupSafe = true
 					local setup: { Insn } = { l1, l2 }
-					if l3 ~= nil then table.insert(setup, l3) end
-					table.insert(setup, prep)
+					if l3 ~= nil then table_insert(setup, l3) end
+					table_insert(setup, prep)
 					for _, insn in code do
 						local ref = insn._tref
 						for _, s in setup do
@@ -596,10 +599,10 @@ local function passLoopUnrollOnce(proto: Proto): boolean
 					end
 					if setupSafe then
 						for _, c in replacement do
-							table.insert(newcode, c)
+							table_insert(newcode, c)
 						end
 						for j = L + 1, #code do
-							table.insert(newcode, code[j])
+							table_insert(newcode, code[j])
 						end
 						proto.code = newcode
 						code = newcode
@@ -852,7 +855,7 @@ local function passCopyProp(module: Module, proto: Proto)
 				for _, descriptor in child.upvals do
 					if descriptor.kind == "local" and not seenCaptured[descriptor.index] then
 						seenCaptured[descriptor.index] = true
-						table.insert(captured, descriptor.index)
+						table_insert(captured, descriptor.index)
 					end
 				end
 			end
@@ -876,7 +879,7 @@ local function passCopyProp(module: Module, proto: Proto)
 		for destination, source in aliases do
 			if source == register then
 				stale = stale or {}
-				table.insert(stale, destination)
+				table_insert(stale, destination)
 			end
 		end
 		if stale then
@@ -1011,7 +1014,7 @@ local function passInline(module: Module, proto: Proto)
 				local call: Insn? = nil
 				local callIdx: number? = nil
 				local base = mv.a :: number
-				for j = i + 1, math.min(#code, i + 1 + INLINE_MAX_INSNS) do
+				for j = i + 1, math_min(#code, i + 1 + INLINE_MAX_INSNS) do
 					local cand = code[j]
 					if cand.a == base and cand.op ~= "call" and cand.op ~= "callinternal" then
 						break
@@ -1081,7 +1084,7 @@ local function passInline(module: Module, proto: Proto)
 								if src.op == "return" then
 									local head: Insn = { op = "nop", line = src.line }
 									returnHead[k] = head
-									table.insert(body, head)
+									table_insert(body, head)
 									local b = src.b :: number
 									local ra = src.a :: number
 									local n = if b == 0 then 0 else b - 1
@@ -1089,16 +1092,16 @@ local function passInline(module: Module, proto: Proto)
 										local dst = base + m
 										local srcReg = ra + m + shift
 										if dst ~= srcReg then
-											table.insert(body, { op = "move", a = dst, b = srcReg, line = src.line })
+											table_insert(body, { op = "move", a = dst, b = srcReg, line = src.line })
 										end
 									end
 									for m = n, nresults - 1 do
-										table.insert(body, { op = "loadnil", a = base + m, line = src.line })
+										table_insert(body, { op = "loadnil", a = base + m, line = src.line })
 									end
 									local jmp: Insn = { op = "jump", line = src.line, _tref = endLabel }
-									table.insert(body, jmp)
+									table_insert(body, jmp)
 								else
-									table.insert(body, clones[k])
+									table_insert(body, clones[k])
 								end
 							end
 							for kk, s2 in cc do
@@ -1107,7 +1110,7 @@ local function passInline(module: Module, proto: Proto)
 									clones[kk]._tref = returnHead[t2]
 								end
 							end
-							table.insert(body, endLabel)
+							table_insert(body, endLabel)
 							local ci: number = callIdx
 							-- The callee move and the call stay as nop labels: jumps may
 							-- target them (e.g. a loop whose body starts at the move), and
@@ -1118,9 +1121,9 @@ local function passInline(module: Module, proto: Proto)
 								dead.__internal = nil
 							end
 							local newcode: { Insn } = {}
-							for j = 1, ci do table.insert(newcode, code[j]) end
-							for _, c in body do table.insert(newcode, c) end
-							for j = ci + 1, #code do table.insert(newcode, code[j]) end
+							for j = 1, ci do table_insert(newcode, code[j]) end
+							for _, c in body do table_insert(newcode, c) end
+							for j = ci + 1, #code do table_insert(newcode, code[j]) end
 							proto.code = newcode
 							code = newcode
 							local need = shift + callee.maxstack
@@ -1223,10 +1226,10 @@ local function passComparisonJumps(proto: Proto)
 			comparison.a = 0
 			comparison.note = nil
 			comparison._tref = branch._tref
-			table.insert(out, comparison)
+			table_insert(out, comparison)
 			index += 2
 		else
-			table.insert(out, comparison)
+			table_insert(out, comparison)
 			index += 1
 		end
 	end
@@ -1261,7 +1264,7 @@ local function passCompact(proto: Proto)
 	local out: { Insn } = {}
 	for _, insn in code do
 		if insn.op ~= "nop" or (targeted[insn] and redirect[insn] == nil) then
-			table.insert(out, insn)
+			table_insert(out, insn)
 		end
 	end
 	proto.code = out
@@ -1361,6 +1364,9 @@ function Optimizer.optimize(module: Module, options: Options?): Module
 		elseif opts.globalChains or opts.peephole then
 			passPeephole(proto)
 		end
+	end
+	if opts.fuseISA then
+		FuseISA.optimizeModule(module, pool)
 	end
 	return module
 end

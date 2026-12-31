@@ -18,6 +18,9 @@ local Cfg = require("@self/Cfg")
 local Ssa = require("@self/Ssa")
 local SsaOpt = require("@self/SsaOpt")
 
+local table_clone = table.clone
+local table_remove = table.remove
+
 local Lamia = {}
 
 export type Options = {
@@ -169,9 +172,9 @@ function Lamia.compile(source: string, options: Options?): buffer
 end
 
 local function defaultEnv(overrides: { [string]: any }?): Env.EnvTable
-	return Env.new(overrides, function(source: string, _chunkname: string?, env: Env.EnvTable): Vm.ClosureFn
-		local bc = Lamia.compile(source)
-		return Vm.load(bc, env)
+	return Env.new(overrides, function(source: string, chunkname: string?, env: Env.EnvTable): Vm.ClosureFn
+		local bc = Lamia.compile(source, if chunkname ~= nil then { chunkname = chunkname } else nil)
+		return Vm.load(bc, env, chunkname)
 	end, function()
 		return Vm.positionString()
 	end, function()
@@ -264,12 +267,12 @@ function Lamia.unmount(target: any): boolean
 			if entry.pipeline ~= nil then
 				for j = #mountedPipeline, 1, -1 do
 					if mountedPipeline[j] == entry.pipeline then
-						table.remove(mountedPipeline, j)
+						table_remove(mountedPipeline, j)
 						break
 					end
 				end
 			end
-			table.remove(mountedEntries, i)
+			table_remove(mountedEntries, i)
 			return true
 		end
 	end
@@ -362,14 +365,14 @@ Lamia.unmountPlugin = Lamia.unmount
 
 -- Default fuseISA and loopUnroll off for Emit so output stays compact and idiomatic.
 function Lamia.emit(source: string, options: Options?): string
-	local opt: Optimizer.Options = table.clone(optimizeOptions(options))
+	local opt: Optimizer.Options = table_clone(optimizeOptions(options))
 	if not (options and options.optimize and options.optimize.fuseISA ~= nil) then
 		opt.fuseISA = false
 	end
 	if not (options and options.optimize and options.optimize.loopUnroll ~= nil) then
 		opt.loopUnroll = false
 	end
-	local emitOpts: Options = if options then table.clone(options) else {}
+	local emitOpts: Options = if options then table_clone(options) else {}
 	emitOpts.optimize = opt
 	local context = Plugins.context(emitOpts, source)
 	local root, hotcomments = parseSource(source, context)

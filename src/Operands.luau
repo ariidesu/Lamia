@@ -3,6 +3,9 @@
 
 local IR = require("./IR")
 
+local math_max = math.max
+local math_min = math.min
+
 type Module = IR.Module
 type Proto = IR.Proto
 type Insn = IR.Insn
@@ -49,7 +52,7 @@ local function push(list: { number }, r: number?, maxstack: number)
 end
 local function pushRange(list: { number }, first: number?, last: number?, maxstack: number)
 	if first == nil or last == nil then return end
-	for r = math.max(first, 0), math.min(last, maxstack - 1) do
+	for r = math_max(first, 0), math_min(last, maxstack - 1) do
 		list[#list + 1] = r
 	end
 end
@@ -143,6 +146,76 @@ function Operands.of(module: Module, maxstack: number, insn: Insn): ({ number },
 		pushRange(uses, a, (a :: number) + 1, maxstack)
 	elseif op == "forgprep" or op == "forgloop" or op == "forgloop1" or op == "forgloop2" then
 		pushRange(uses, a, (a :: number) + 2, maxstack)
+	elseif op == "getupval_move" then
+		push(uses, insn.aux, maxstack)
+		push(defs, a, maxstack)
+		push(defs, c, maxstack)
+	elseif op == "getupval_move2" then
+		push(uses, c, maxstack)
+		push(uses, insn.aux, maxstack)
+		pushRange(defs, a, (a :: number) + 2, maxstack)
+	elseif op == "getupval_move_load" then
+		push(uses, c, maxstack)
+		pushRange(defs, a, (a :: number) + 2, maxstack)
+	elseif op == "move2" then
+		push(uses, b, maxstack)
+		push(uses, insn.aux, maxstack)
+		push(defs, a, maxstack)
+		push(defs, c, maxstack)
+	elseif op == "move3" then
+		push(uses, b, maxstack)
+		push(uses, c, maxstack)
+		push(uses, insn.aux, maxstack)
+		pushRange(defs, a, (a :: number) + 2, maxstack)
+	elseif op == "loadv2" then
+		push(defs, a, maxstack)
+		push(defs, c, maxstack)
+	elseif op == "gettable2" or op == "muladd" or op == "mulsub" or op == "add3" or op == "mul3"
+		or op == "add_gettable" or op == "mul_gettable" or op == "add_gettable2" then
+		push(uses, b, maxstack)
+		push(uses, c, maxstack)
+		push(uses, insn.aux, maxstack)
+		push(defs, a, maxstack)
+	elseif op == "muladdk" or op == "add_gettablek" or op == "addk_gettable" or op == "fastcall2" then
+		push(uses, b, maxstack)
+		push(uses, c, maxstack)
+		push(defs, a, maxstack)
+	elseif op == "gettablek2" or op == "gettablen2" or op == "mulk_addk" or op == "addk_jump"
+		or op == "fastcall1" or op == "fastcall2k" then
+		push(uses, b, maxstack)
+		push(defs, a, maxstack)
+	elseif op == "gettablek_pair" then
+		push(uses, b, maxstack)
+		pushRange(defs, a, (a :: number) + 1, maxstack)
+	elseif op == "subk_move" then
+		push(uses, b, maxstack)
+		push(uses, c, maxstack)
+		pushRange(defs, a, (a :: number) + 1, maxstack)
+	elseif op == "add_settablek" or op == "gettable_settable"
+		or op == "mul_settable" or op == "sub_settable" or op == "mulsub_settable" then
+		push(uses, a, maxstack)
+		push(uses, b, maxstack)
+		push(uses, c, maxstack)
+		push(uses, insn.aux, maxstack)
+	elseif op == "gettable_jlt" then
+		push(uses, a, maxstack)
+		push(uses, b, maxstack)
+		push(uses, c, maxstack)
+	elseif op == "gettable_jeqk" or op == "fastcall_void2" then
+		push(uses, a, maxstack)
+		push(uses, b, maxstack)
+	elseif op == "fastcall_void3" then
+		pushRange(uses, a, (a :: number) + 2, maxstack)
+	elseif op == "fastcall3" then
+		local rc = insn.aux or 1
+		pushRange(uses, b, (b :: number) + 2, maxstack)
+		pushRange(defs, a, (a :: number) + rc - 1, maxstack)
+	elseif op == "getimport_call1" then
+		push(uses, c, maxstack)
+		push(defs, a, maxstack)
+	elseif op == "getimport_call2" then
+		pushRange(uses, (a :: number) + 1, (a :: number) + 2, maxstack)
+		push(defs, a, maxstack)
 	end
 	return uses, defs
 end
