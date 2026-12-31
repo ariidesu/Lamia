@@ -3830,6 +3830,7 @@ local function makeFactory(
 							return callee(a1)
 						elseif kind == -3 then
 							local a1, a2 = S[2], S[4]
+							S[4] = nil
 							if spare == nil then spare = S else releaseSlow(S) end
 							return callee(a1, a2)
 						elseif kind == -1 then
@@ -3837,10 +3838,12 @@ local function makeFactory(
 							return callee()
 						elseif kind == -4 then
 							local a1, a2, a3 = S[2], S[4], S[6]
+							S[4] = nil
 							if spare == nil then spare = S else releaseSlow(S) end
 							return callee(a1, a2, a3)
 						else
 							local a1, a2, a3, a4 = S[2], S[4], S[6], S[7]
+							S[4] = nil
 							if spare == nil then spare = S else releaseSlow(S) end
 							return callee(a1, a2, a3, a4)
 						end
@@ -3958,6 +3961,7 @@ local function makeFactory(
 					return callee(a1)
 				elseif kind == -3 then
 					local a1, a2 = S[2], S[4]
+					S[4] = nil
 					if spare == nil then spare = S else releaseSlow(S) end
 					return callee(a1, a2)
 				elseif kind == -1 then
@@ -3965,10 +3969,12 @@ local function makeFactory(
 					return callee()
 				elseif kind == -4 then
 					local a1, a2, a3 = S[2], S[4], S[6]
+					S[4] = nil
 					if spare == nil then spare = S else releaseSlow(S) end
 					return callee(a1, a2, a3)
 				else
 					local a1, a2, a3, a4 = S[2], S[4], S[6], S[7]
+					S[4] = nil
 					if spare == nil then spare = S else releaseSlow(S) end
 					return callee(a1, a2, a3, a4)
 				end
