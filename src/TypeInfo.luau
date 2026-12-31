@@ -3,6 +3,11 @@
 
 local Syntax = require("./vendor/LuauParser/Syntax")
 
+local string_lower = string.lower
+local string_match = string.match
+local table_freeze = table.freeze
+local table_sort = table.sort
+
 type AstExpr = Syntax.AstExpr
 type AstStat = Syntax.AstStat
 type AstStatBlock = Syntax.AstStatBlock
@@ -45,16 +50,16 @@ export type Result = {
 	exprTypes: { [AstExpr]: Type },
 }
 
-local T_ANY: Type = table.freeze({ kind = "any" })
-local T_NIL: Type = table.freeze({ kind = "nil" })
-local T_BOOLEAN: Type = table.freeze({ kind = "boolean" })
-local T_NUMBER: Type = table.freeze({ kind = "number" })
-local T_STRING: Type = table.freeze({ kind = "string" })
-local T_VECTOR: Type = table.freeze({ kind = "vector" })
-local T_BUFFER: Type = table.freeze({ kind = "buffer" })
-local T_TABLE: Type = table.freeze({ kind = "table" })
-local T_FUNCTION: Type = table.freeze({ kind = "function" })
-local T_THREAD: Type = table.freeze({ kind = "thread" })
+local T_ANY: Type = table_freeze({ kind = "any" })
+local T_NIL: Type = table_freeze({ kind = "nil" })
+local T_BOOLEAN: Type = table_freeze({ kind = "boolean" })
+local T_NUMBER: Type = table_freeze({ kind = "number" })
+local T_STRING: Type = table_freeze({ kind = "string" })
+local T_VECTOR: Type = table_freeze({ kind = "vector" })
+local T_BUFFER: Type = table_freeze({ kind = "buffer" })
+local T_TABLE: Type = table_freeze({ kind = "table" })
+local T_FUNCTION: Type = table_freeze({ kind = "function" })
+local T_THREAD: Type = table_freeze({ kind = "thread" })
 
 TypeInfo.ANY = T_ANY
 TypeInfo.NIL = T_NIL
@@ -172,7 +177,7 @@ function TypeInfo.runtimeType(t: Type?): string?
 end
 
 local function isIdent(s: string): boolean
-	return string.match(s, "^[%a_][%w_]*$") ~= nil
+	return string_match(s, "^[%a_][%w_]*$") ~= nil
 end
 
 -- Formats a resolved Type as a self-contained Luau annotation safe for Emit (no external aliases).
@@ -201,7 +206,7 @@ function TypeInfo.toLuauType(t: Type?, depth: number?): string?
 				parts[#parts + 1] = `{name}: {ps}`
 			end
 			if count == 0 then return nil end
-			table.sort(parts)
+			table_sort(parts)
 			return `\{ {table.concat(parts, ", ")} \}`
 		elseif t.indexerValue ~= nil then
 			local vs = TypeInfo.toLuauType(t.indexerValue, d + 1)
@@ -223,7 +228,7 @@ local function hasAttr(attrs: { AstAttr }?, name: string): boolean
 	for _, attr in attrs do
 		local t = attr.type
 		local n = attr.name
-		if (t ~= nil and string.lower(t) == name) or (n ~= nil and string.lower(n) == name) then
+		if (t ~= nil and string_lower(t) == name) or (n ~= nil and string_lower(n) == name) then
 			return true
 		end
 	end
@@ -235,7 +240,7 @@ function TypeInfo.analyze(root: AstStatBlock, hotcomments: { HotComment }?): Res
 	local strictMode = false
 	if hotcomments ~= nil then
 		for _, hc in hotcomments do
-			local trimmed = string.match(hc.content, "^%s*(.-)%s*$")
+			local trimmed = string_match(hc.content, "^%s*(.-)%s*$")
 			if trimmed == "native" then
 				nativeModule = true
 			elseif trimmed == "strict" then

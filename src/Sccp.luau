@@ -5,6 +5,11 @@ local IR = require("./IR")
 local ConstantPool = require("./ConstantPool")
 local TypeInfo = require("./TypeInfo")
 
+local tostring = tostring
+local table_clone = table.clone
+local table_create = table.create
+local table_insert = table.insert
+
 type Module = IR.Module
 type Proto = IR.Proto
 type Insn = IR.Insn
@@ -99,7 +104,7 @@ local FOLDABLE: { [string]: boolean } = {
 	muladdnumk = true,
 }
 
-local EVALUABLE = table.clone(FOLDABLE)
+local EVALUABLE = table_clone(FOLDABLE)
 for _, op in { "loadnil", "loadbool", "loadn", "loadk" } do
 	EVALUABLE[op] = true
 end
@@ -192,7 +197,7 @@ local function truthy(value: LatticeValue): boolean
 end
 
 local function copyState(state: State, maxstack: number): State
-	return table.clone(state)
+	return table_clone(state)
 end
 
 local function mergeState(current: State?, incoming: State, maxstack: number, adopt: boolean): (State, boolean)
@@ -491,14 +496,14 @@ local function successors(insn: Insn, pc: number, count: number, decision: boole
 			return if pc < count then { pc + 1 } else {}
 		else
 			local result = {}
-			if pc < count then table.insert(result, pc + 1) end
-			if insn.target ~= nil then table.insert(result, insn.target) end
+			if pc < count then table_insert(result, pc + 1) end
+			if insn.target ~= nil then table_insert(result, insn.target) end
 			return result
 		end
 	elseif LOOP_BRANCH[op] then
 		local result = {}
-		if pc < count then table.insert(result, pc + 1) end
-		if insn.target ~= nil then table.insert(result, insn.target) end
+		if pc < count then table_insert(result, pc + 1) end
+		if insn.target ~= nil then table_insert(result, insn.target) end
 		return result
 	elseif pc < count then
 		return { pc + 1 }
@@ -565,7 +570,7 @@ function Sccp.optimize(module: Module, proto: Proto, sharedPool: ConstantPool.Po
 	end
 	local pool = sharedPool or ConstantPool.new(module.constants)
 	local maxstack = proto.maxstack
-	local entry: State = table.create(maxstack, NIL :: LatticeValue)
+	local entry: State = table_create(maxstack, NIL :: LatticeValue)
 	for register = 1, maxstack do
 		if register <= proto.numparams then
 			entry[register] = if trustTypes and proto.paramTypes ~= nil then typeToLattice(proto.paramTypes[register]) else VARYING
@@ -575,7 +580,7 @@ function Sccp.optimize(module: Module, proto: Proto, sharedPool: ConstantPool.Po
 	end
 
 	local leaders: { [number]: boolean } = { [1] = true }
-	local candidates: { boolean } = table.create(count, false :: boolean)
+	local candidates: { boolean } = table_create(count, false :: boolean)
 	local rewrites: { LatticeValue } = {}
 	for pc, insn in code do
 		candidates[pc] = FOLDABLE[insn.op] == true and insn.target == nil
@@ -587,7 +592,7 @@ function Sccp.optimize(module: Module, proto: Proto, sharedPool: ConstantPool.Po
 		end
 	end
 	local starts: { number }, finishes: { number } = {}, {}
-	local blockOf: { number } = table.create(count, 0)
+	local blockOf: { number } = table_create(count, 0)
 	local blockCount = 0
 	for pc = 1, count do
 		if leaders[pc] then
@@ -615,7 +620,7 @@ function Sccp.optimize(module: Module, proto: Proto, sharedPool: ConstantPool.Po
 		end
 	end
 	incoming[1] = entry
-	local queued: { boolean } = table.create(blockCount, false :: boolean)
+	local queued: { boolean } = table_create(blockCount, false :: boolean)
 	queued[1] = true
 	local pending = 1
 	local lowest = 1

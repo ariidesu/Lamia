@@ -5,6 +5,12 @@ local IR = require("./IR")
 local TypeInfo = require("./TypeInfo")
 local Syntax = require("./vendor/LuauParser/Syntax")
 
+local pcall = pcall
+local math_max = math.max
+local math_min = math.min
+local table_insert = table.insert
+local table_remove = table.remove
+
 type Insn = IR.Insn
 type Proto = IR.Proto
 type Module = IR.Module
@@ -271,19 +277,19 @@ local function pushProto(self: Codegen, numparams: number, isvararg: boolean): P
 		loopClose = {},
 	}
 	self.ps = ps
-	table.insert(self.stateStack, ps)
+	table_insert(self.stateStack, ps)
 	return ps
 end
 
 local function popProto(self: Codegen): ()
-	table.remove(self.stateStack)
+	table_remove(self.stateStack)
 	self.ps = self.stateStack[#self.stateStack]
 end
 
 local function bindLocal(self: Codegen, astlocal: AstLocal, reg: number): ()
 	local ps = self.ps
 	ps.locals[astlocal] = reg
-	table.insert(ps.localStack, { al = astlocal, reg = reg })
+	table_insert(ps.localStack, { al = astlocal, reg = reg })
 	local ti = self.typeInfo
 	if ti ~= nil then
 		local lt = ti.localTypes[astlocal]
@@ -342,7 +348,7 @@ local function resolveLocalOrUpval(self: Codegen, astlocal: AstLocal): (string, 
 	local chain: { ProtoState } = {}
 	local cursor: ProtoState? = self.ps
 	while cursor do
-		table.insert(chain, cursor)
+		table_insert(chain, cursor)
 		cursor = cursor.parent
 	end
 	for depth = 2, #chain do
@@ -776,7 +782,7 @@ function visitConditionTrue(self: Codegen, node: AstExpr): { Insn }
 			setTop(self, base)
 			local rightExits = visitConditionTrue(self, rightNode)
 			for _, exit in rightExits do
-				table.insert(exits, exit)
+				table_insert(exits, exit)
 			end
 			return exits
 		elseif op == 14 then
@@ -829,7 +835,7 @@ function visitConditionFalse(self: Codegen, node: AstExpr): { Insn }
 			setTop(self, base)
 			local rightExits = visitConditionFalse(self, rightNode)
 			for _, exit in rightExits do
-				table.insert(exits, exit)
+				table_insert(exits, exit)
 			end
 			return exits
 		elseif op == 15 then
@@ -1003,7 +1009,7 @@ function visitTable(self: Codegen, node: AstExprTable, dst: number): ()
 				templatable = false
 				break
 			end
-			table.insert(entries, { key = keyNode.value, value = value })
+			table_insert(entries, { key = keyNode.value, value = value })
 		end
 		if templatable then
 			local index = #self.module.constants + 1
@@ -1021,7 +1027,7 @@ function visitTable(self: Codegen, node: AstExprTable, dst: number): ()
 			arrayCapacity += 1
 		end
 	end
-	emit(self, { op = "newtable", a = dst, b = math.min(arrayCapacity, 255), c = 0 })
+	emit(self, { op = "newtable", a = dst, b = math_min(arrayCapacity, 255), c = 0 })
 	setTop(self, dst + 1)
 
 	local arrayCount = 0
@@ -1205,7 +1211,7 @@ function visitExprList(self: Codegen, exprs: { AstExpr }, base: number, want: nu
 		for i = 0, want - 1 do
 			emit(self, { op = "loadnil", a = base + i })
 		end
-		setTop(self, base + math.max(want, 0))
+		setTop(self, base + math_max(want, 0))
 		return
 	end
 	for i = 1, n do
@@ -1329,28 +1335,28 @@ function registerBreak(self: Codegen, jmp: Insn): ()
 	local stack = self.ps.breaks
 	local top = stack[#stack]
 	assert(top, "break outside loop")
-	table.insert(top, jmp)
+	table_insert(top, jmp)
 end
 
 function registerContinue(self: Codegen, jmp: Insn): ()
 	local stack = self.ps.continues
 	local top = stack[#stack]
 	assert(top, "continue outside loop")
-	table.insert(top, jmp)
+	table_insert(top, jmp)
 end
 
 function pushLoop(self: Codegen, closeBase: number?): ()
 	local emptyBreaks: { Insn } = {}
 	local emptyContinues: { Insn } = {}
-	table.insert(self.ps.breaks, emptyBreaks)
-	table.insert(self.ps.continues, emptyContinues)
-	table.insert(self.ps.loopClose, closeBase or -1)
+	table_insert(self.ps.breaks, emptyBreaks)
+	table_insert(self.ps.continues, emptyContinues)
+	table_insert(self.ps.loopClose, closeBase or -1)
 end
 
 function popLoop(self: Codegen, breakTarget: number, continueTarget: number): ()
-	local breaks = table.remove(self.ps.breaks) :: { Insn }
-	local continues = table.remove(self.ps.continues) :: { Insn }
-	table.remove(self.ps.loopClose)
+	local breaks = table_remove(self.ps.breaks) :: { Insn }
+	local continues = table_remove(self.ps.continues) :: { Insn }
+	table_remove(self.ps.loopClose)
 	for _, j in breaks do
 		j.target = breakTarget
 	end
@@ -1528,7 +1534,7 @@ function visitStatIf(self: Codegen, stat: AstStatIf): ()
 		visitBlock(self, node.thenbody)
 		local elsebody = node.elsebody
 		if elsebody ~= nil then
-			table.insert(endJumps, emitJump(self, "jump"))
+			table_insert(endJumps, emitJump(self, "jump"))
 		end
 		local nextTarget = here(self)
 		for _, branch in toNext do

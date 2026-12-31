@@ -4,6 +4,17 @@
 local IR = require("./IR")
 local TypeInfo = require("./TypeInfo")
 
+local bit32_band = bit32.band
+local bit32_bnot = bit32.bnot
+local bit32_bor = bit32.bor
+local bit32_lshift = bit32.lshift
+local math_ceil = math.ceil
+local math_floor = math.floor
+local math_max = math.max
+local math_min = math.min
+local table_clone = table.clone
+local table_create = table.create
+
 type Module = IR.Module
 type Proto = IR.Proto
 type Insn = IR.Insn
@@ -109,35 +120,35 @@ local CONDITIONAL_JUMP: { [string]: boolean } = {
 
 -- Unboxed u32 bitmask for maxstack <= 32 (`words == 1`), word array otherwise.
 local function clone(bits: Bits, words: number): Bits
-	return if words == 1 then bits else table.clone(bits :: { number })
+	return if words == 1 then bits else table_clone(bits :: { number })
 end
 
 local function empty(words: number): Bits
-	return if words == 1 then 0 else table.create(words, 0)
+	return if words == 1 then 0 else table_create(words, 0)
 end
 
 local function has(bits: Bits, register: number?): boolean
 	if register == nil or register < 0 then return false end
 	if type(bits) == "number" then
-		return register < 32 and bit32.band(bits, bit32.lshift(1, register)) ~= 0
+		return register < 32 and bit32_band(bits, bit32_lshift(1, register)) ~= 0
 	end
-	local word = math.floor(register / 32) + 1
-	return bit32.band(bits[word] or 0, bit32.lshift(1, register % 32)) ~= 0
+	local word = math_floor(register / 32) + 1
+	return bit32_band(bits[word] or 0, bit32_lshift(1, register % 32)) ~= 0
 end
 
 local function set(bits: Bits, register: number?, value: boolean): Bits
 	if register == nil or register < 0 then return bits end
 	if type(bits) == "number" then
 		if register >= 32 then return bits end
-		local mask = bit32.lshift(1, register)
-		return if value then bit32.bor(bits, mask) else bit32.band(bits, bit32.bnot(mask))
+		local mask = bit32_lshift(1, register)
+		return if value then bit32_bor(bits, mask) else bit32_band(bits, bit32_bnot(mask))
 	end
-	local word = math.floor(register / 32) + 1
-	local mask = bit32.lshift(1, register % 32)
+	local word = math_floor(register / 32) + 1
+	local mask = bit32_lshift(1, register % 32)
 	if value then
-		bits[word] = bit32.bor(bits[word], mask)
+		bits[word] = bit32_bor(bits[word], mask)
 	else
-		bits[word] = bit32.band(bits[word], bit32.bnot(mask))
+		bits[word] = bit32_band(bits[word], bit32_bnot(mask))
 	end
 	return bits
 end
@@ -146,33 +157,33 @@ local function setRange(bits: Bits, first: number?, last: number?, value: boolea
 	if first == nil or last == nil then return bits end
 	if first > last then return bits end
 	if first == last then return set(bits, first, value) end
-	local lo = math.max(first, 0)
+	local lo = math_max(first, 0)
 	if type(bits) == "number" then
-		local hi = math.min(last, 31)
+		local hi = math_min(last, 31)
 		if lo > hi then return bits end
 		local width = hi - lo + 1
 		local mask = if width == 32
-			then bit32.bnot(0)
-			else bit32.lshift(bit32.lshift(1, width) - 1, lo)
+			then bit32_bnot(0)
+			else bit32_lshift(bit32_lshift(1, width) - 1, lo)
 		return if value
-			then bit32.bor(bits :: number, mask)
-			else bit32.band(bits :: number, bit32.bnot(mask))
+			then bit32_bor(bits :: number, mask)
+			else bit32_band(bits :: number, bit32_bnot(mask))
 	end
 	local words = bits :: { number }
-	local hi = math.min(last, #words * 32 - 1)
+	local hi = math_min(last, #words * 32 - 1)
 	if lo > hi then return bits end
-	local firstWord = math.floor(lo / 32) + 1
-	local lastWord = math.floor(hi / 32) + 1
+	local firstWord = math_floor(lo / 32) + 1
+	local lastWord = math_floor(hi / 32) + 1
 	for word = firstWord, lastWord do
 		local low = if word == firstWord then lo % 32 else 0
 		local high = if word == lastWord then hi % 32 else 31
 		local width = high - low + 1
 		local mask = if width == 32
-			then bit32.bnot(0)
-			else bit32.lshift(bit32.lshift(1, width) - 1, low)
+			then bit32_bnot(0)
+			else bit32_lshift(bit32_lshift(1, width) - 1, low)
 		words[word] = if value
-			then bit32.bor(words[word], mask)
-			else bit32.band(words[word], bit32.bnot(mask))
+			then bit32_bor(words[word], mask)
+			else bit32_band(words[word], bit32_bnot(mask))
 	end
 	return bits
 end
@@ -304,11 +315,11 @@ local function transfer(module: Module, proto: Proto, insn: Insn, input: Bits, w
 
 	if hasCaptured and MAY_REENTER[op] and not safe then
 		if words == 1 then
-			output = bit32.band(output :: number, bit32.bnot(captured :: number))
+			output = bit32_band(output :: number, bit32_bnot(captured :: number))
 		else
 			local result, capturedWords = output :: { number }, captured :: { number }
 			for word = 1, words do
-				result[word] = bit32.band(result[word], bit32.bnot(capturedWords[word]))
+				result[word] = bit32_band(result[word], bit32_bnot(capturedWords[word]))
 			end
 		end
 	end
@@ -330,7 +341,7 @@ function NumericSpecialize.optimize(module: Module, proto: Proto, trustTypesOpt:
 	end
 	if not needed then return end
 	local trustTypes = trustTypesOpt == true or proto.isChecked == true
-	local words = math.max(1, math.ceil(proto.maxstack / 32))
+	local words = math_max(1, math_ceil(proto.maxstack / 32))
 	local captured = capturedBits(module, proto, words)
 	local hasCaptured = false
 	if words == 1 then
@@ -347,7 +358,7 @@ function NumericSpecialize.optimize(module: Module, proto: Proto, trustTypesOpt:
 		return if ref ~= nil then indexOf[ref] else insn.target
 	end
 
-	local leaders: { boolean } = table.create(count, false :: boolean)
+	local leaders: { boolean } = table_create(count, false :: boolean)
 	leaders[1] = true
 	for pc, insn in code do
 		local op = insn.op
@@ -363,7 +374,7 @@ function NumericSpecialize.optimize(module: Module, proto: Proto, trustTypesOpt:
 	end
 	local starts: { number } = {}
 	local finishes: { number } = {}
-	local blockOf: { number } = table.create(count, 0)
+	local blockOf: { number } = table_create(count, 0)
 	local blockCount = 0
 	for pc = 1, count do
 		if leaders[pc] then
@@ -376,7 +387,7 @@ function NumericSpecialize.optimize(module: Module, proto: Proto, trustTypesOpt:
 	finishes[blockCount] = count
 
 	local incoming: { [number]: Bits } = {}
-	local queued: { boolean } = table.create(blockCount, false :: boolean)
+	local queued: { boolean } = table_create(blockCount, false :: boolean)
 	local pending = 1
 	local lowest = 1
 	local currentBlock = 0
@@ -409,12 +420,12 @@ function NumericSpecialize.optimize(module: Module, proto: Proto, trustTypesOpt:
 		end
 		local changed = false
 		if words == 1 then
-			local joined = bit32.band(current :: number, state :: number)
+			local joined = bit32_band(current :: number, state :: number)
 			if joined ~= current then incoming[block] = joined; changed = true end
 		else
 			local currentWords, stateWords = current :: { number }, state :: { number }
 			for word = 1, words do
-				local joined = bit32.band(currentWords[word], stateWords[word])
+				local joined = bit32_band(currentWords[word], stateWords[word])
 				if joined ~= currentWords[word] then currentWords[word] = joined; changed = true end
 			end
 		end

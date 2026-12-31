@@ -3,6 +3,9 @@
 
 local IR = require("./IR")
 
+local table_create = table.create
+local table_insert = table.insert
+
 type Proto = IR.Proto
 
 local Cfg = {}
@@ -22,14 +25,14 @@ local UNCONDITIONAL: { [string]: boolean } = { jump = true, forprep = true, forp
 function Cfg.build(proto: Proto): Graph
 	local code = proto.code
 	local n = #code
-	local leader = table.create(n + 1, false)
+	local leader = table_create(n + 1, false)
 	if n > 0 then leader[1] = true end
 	for pc, insn in code do
 		local t = insn.target
 		if t ~= nil and t >= 1 and t <= n then leader[t] = true end
 		if (t ~= nil or TERMINATOR[insn.op]) and pc < n then leader[pc + 1] = true end
 	end
-	local starts: { number }, finishes: { number }, blockOf: { number } = {}, {}, table.create(n, 0)
+	local starts: { number }, finishes: { number }, blockOf: { number } = {}, {}, table_create(n, 0)
 	local count = 0
 	for pc = 1, n do
 		if leader[pc] then
@@ -49,8 +52,8 @@ function Cfg.build(proto: Proto): Graph
 	local function edge(from: number, toPc: number?)
 		if toPc == nil or toPc < 1 or toPc > n then return end
 		local to = blockOf[toPc]
-		table.insert(succ[from], to)
-		table.insert(pred[to], from)
+		table_insert(succ[from], to)
+		table_insert(pred[to], from)
 	end
 	for b = 1, count do
 		local last = finishes[b]

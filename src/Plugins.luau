@@ -4,6 +4,8 @@
 local IR = require("./IR")
 local Syntax = require("./vendor/LuauParser/Syntax")
 
+local pcall = pcall
+
 local Plugins = {}
 
 export type OptionsLike = {

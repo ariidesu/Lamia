@@ -5,6 +5,11 @@ local IR = require("./IR")
 local Cfg = require("./Cfg")
 local Operands = require("./Operands")
 
+local table_clone = table.clone
+local table_create = table.create
+local table_insert = table.insert
+local table_remove = table.remove
+
 type Module = IR.Module
 type Proto = IR.Proto
 
@@ -99,8 +104,8 @@ function Ssa.build(module: Module, proto: Proto, recordReaching: boolean?): Form
 	end
 
 	local emptyNums: { number } = {}
-	local useList: { { number } } = table.create(#code, emptyNums)
-	local defList: { { number } } = table.create(#code, emptyNums)
+	local useList: { { number } } = table_create(#code, emptyNums)
+	local defList: { { number } } = table_create(#code, emptyNums)
 	local defBlocks: { [number]: { [number]: boolean } } = {}
 	for pc, insn in code do
 		local uses, defs = Operands.of(module, maxstack, insn)
@@ -132,7 +137,7 @@ function Ssa.build(module: Module, proto: Proto, recordReaching: boolean?): Form
 		for b in blocks do work[#work + 1] = b end
 		local placed: { [number]: boolean } = {}
 		while #work > 0 do
-			local b = table.remove(work) :: number
+			local b = table_remove(work) :: number
 			for f in frontier[b] do
 				if not placed[f] then
 					placed[f] = true
@@ -149,7 +154,7 @@ function Ssa.build(module: Module, proto: Proto, recordReaching: boolean?): Form
 	for _, b in rpo do children[b] = {} end
 	for _, b in rpo do
 		local d = idom[b]
-		if d ~= nil and d ~= b then table.insert(children[d], b) end
+		if d ~= nil and d ~= b then table_insert(children[d], b) end
 	end
 	local current: { [number]: number } = {}
 	for r = 0, maxstack - 1 do
@@ -170,7 +175,7 @@ function Ssa.build(module: Module, proto: Proto, recordReaching: boolean?): Form
 		end
 		for pc = graph.starts[b], graph.finishes[b] do
 			local reach = reachingOut
-			if reach ~= nil then reach[pc] = table.clone(current) end
+			if reach ~= nil then reach[pc] = table_clone(current) end
 			local u = {}
 			for _, r in useList[pc] do
 				if not pinned[r] then u[r] = current[r] end

@@ -4,6 +4,11 @@
 local IR = require("./IR")
 local Ssa = require("./Ssa")
 
+local next = next
+local tostring = tostring
+local string_sub = string.sub
+local table_clear = table.clear
+
 type Module = IR.Module
 type Proto = IR.Proto
 type Insn = IR.Insn
@@ -161,7 +166,7 @@ local function passGvn(module: Module, proto: Proto, form: Ssa.Form, trustTypes:
 				if a ~= nil and not pinned[a] and defs ~= nil and defs[a] ~= nil and uses ~= nil then
 					local key = pureExprKey(insn, uses, trustTypes)
 					if key ~= nil then
-						local isRec = string.sub(key, 1, 2) == "R:"
+						local isRec = string_sub(key, 1, 2) == "R:"
 						local isConstLoad = op == "loadn" or op == "loadk" or op == "loadbool" or op == "loadnil"
 						local hit = if isRec then recAvail[key] else avail[key]
 						if hit ~= nil and curVal[hit.reg] == hit.val and (hit.reg == a or not isConstLoad) then
@@ -189,7 +194,7 @@ local function passGvn(module: Module, proto: Proto, form: Ssa.Form, trustTypes:
 				end
 
 				if trustTypes and MAY_WRITE_TABLE[op] and not (op == "gettablek" and insn.pureRecord) then
-					table.clear(recAvail)
+					table_clear(recAvail)
 				end
 
 				if defs ~= nil then
