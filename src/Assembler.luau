@@ -207,17 +207,26 @@ local function analyzeStructuredLoops(proto: Proto): { LoopEntry }
 	local function resolveDest(dst: number): number
 		local cur = dst
 		local hops = 0
-		while cur <= count and hops < 16 do
+		local visited: { [number]: boolean }? = nil
+		while cur <= count do
 			local op = code[cur].op
 			if op == "nop" then
 				cur += 1
-				hops += 1
 			elseif op == "jump" and code[cur].target ~= nil then
+				if hops >= 32 then
+					if visited == nil then
+						visited = {}
+					end
+					if (visited :: { [number]: boolean })[cur] then
+						return cur
+					end
+					(visited :: { [number]: boolean })[cur] = true
+				end
 				cur = code[cur].target :: number
-				hops += 1
 			else
 				break
 			end
+			hops += 1
 		end
 		return cur
 	end
