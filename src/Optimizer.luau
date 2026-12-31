@@ -8,6 +8,7 @@ local NumericSpecialize = require("./NumericSpecialize")
 local ConstantPool = require("./ConstantPool")
 local FuseISA = require("./FuseISA")
 local SsaOpt = require("./SsaOpt")
+local PreEval = require("./PreEval")
 
 local math_min = math.min
 local table_insert = table.insert
@@ -35,6 +36,9 @@ export type Options = {
 	fuseISA: boolean?,
 	ssaOpt: boolean?,
 	trustTypes: boolean?,
+	preEval: boolean?,
+	preEvalMaxSteps: number?,
+	preEvalMaxEntries: number?,
 }
 
 local Optimizer = {}
@@ -1272,7 +1276,7 @@ end
 
 function Optimizer.optimize(module: Module, options: Options?): Module
 	local opts: Options = options or {}
-	local pool = if opts.sccp or opts.fuseISA or (opts.globalChains and opts.constFold ~= false)
+	local pool = if opts.sccp or opts.fuseISA or opts.preEval or (opts.globalChains and opts.constFold ~= false)
 		then ConstantPool.new(module.constants) else nil
 	for _, proto in module.protos do
 		if opts.globalChains then
@@ -1356,16 +1360,55 @@ function Optimizer.optimize(module: Module, options: Options?): Module
 			if opts.globalChains or opts.peephole then
 				passPeephole(proto)
 			end
-			if opts.fuseISA then
-				FuseISA.optimize(module, proto, pool)
-			end
 			passCompact(proto)
 			relinkTargets(proto.code)
 		elseif opts.globalChains or opts.peephole then
 			passPeephole(proto)
 		end
 	end
+	if opts.preEval then
+		local pe = PreEval.optimize(module, pool, {
+			maxSteps = opts.preEvalMaxSteps,
+			maxEntries = opts.preEvalMaxEntries,
+		})
+		if pe.changed then
+			for pid in pe.modifiedProtos do
+				local proto = module.protos[pid]
+				if proto == nil then continue end
+				if opts.sccp then
+					Sccp.optimize(module, proto, pool, opts.trustTypes)
+				end
+				linkTargets(proto.code)
+				if opts.deadCode then
+					passDeadCode(proto)
+				end
+				if opts.comparisonJumps then
+					passComparisonJumps(proto)
+				end
+				if opts.numericSpecialize then
+					NumericSpecialize.optimize(module, proto, opts.trustTypes)
+				end
+				if opts.copyProp then
+					passCopyProp(module, proto)
+				end
+				if opts.deadStore then
+					DeadStore.optimize(module, proto)
+				end
+				if opts.globalChains or opts.peephole then
+					passPeephole(proto)
+				end
+				passCompact(proto)
+				relinkTargets(proto.code)
+			end
+		end
+	end
 	if opts.fuseISA then
+		for _, proto in module.protos do
+			linkTargets(proto.code)
+			FuseISA.optimize(module, proto, pool)
+			passCompact(proto)
+			relinkTargets(proto.code)
+		end
 		FuseISA.optimizeModule(module, pool)
 	end
 	return module

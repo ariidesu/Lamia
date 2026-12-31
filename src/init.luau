@@ -17,6 +17,7 @@ local TypeInfo = require("@self/TypeInfo")
 local Cfg = require("@self/Cfg")
 local Ssa = require("@self/Ssa")
 local SsaOpt = require("@self/SsaOpt")
+local PreEval = require("@self/PreEval")
 
 local table_clone = table.clone
 local table_remove = table.remove
@@ -28,6 +29,7 @@ export type Options = {
 	chunkname: string?,
 	plugins: { Plugins.Plugin }?,
 	native: boolean?,
+	preEval: boolean?,
 }
 
 export type Plugin = Plugins.Plugin
@@ -82,25 +84,31 @@ local function effectivePlugins(options: Options?): { Plugins.Plugin }?
 end
 
 local function optimizeOptions(options: Options?): Optimizer.Options
-	return (options and options.optimize) or {
-		globalChains = true,
-		upvalChains = true,
-		constFold = true,
-		sccp = true,
-		deadStore = true,
-		loopUnroll = true,
-		deadCode = true,
-		jumpThread = true,
-		inlining = true,
-		internalCalls = true,
-		nativeCalls = true,
-		copyProp = true,
-		comparisonJumps = true,
-		numericSpecialize = true,
-		ssaOpt = true,
-		peephole = true,
-		fuseISA = true,
-	}
+	local base: Optimizer.Options = if options and options.optimize
+		then table_clone(options.optimize)
+		else {
+			globalChains = true,
+			upvalChains = true,
+			constFold = true,
+			sccp = true,
+			deadStore = true,
+			loopUnroll = true,
+			deadCode = true,
+			jumpThread = true,
+			inlining = true,
+			internalCalls = true,
+			nativeCalls = true,
+			copyProp = true,
+			comparisonJumps = true,
+			numericSpecialize = true,
+			ssaOpt = true,
+			peephole = true,
+			fuseISA = true,
+		}
+	if options and options.preEval ~= nil and base.preEval == nil then
+		base.preEval = options.preEval
+	end
+	return base
 end
 
 local function expectTable<T>(value: T, stage: string): T
@@ -249,6 +257,7 @@ Lamia.TypeInfo = TypeInfo
 Lamia.Cfg = Cfg
 Lamia.Ssa = Ssa
 Lamia.SsaOpt = SsaOpt
+Lamia.PreEval = PreEval
 
 function Lamia.unmount(target: any): boolean
 	if target == nil then
